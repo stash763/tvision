@@ -82,6 +82,14 @@ public:
 private:
 
     ConsoleCtl &con;
+    // Whether the console refused ANSI escape sequences. Kept because
+    // getColorCount() has to answer that question, and it is asked from inside the
+    // AnsiScreenWriter's own construction, where ansiScreenWriter below has not
+    // been assigned yet: asking that member there reports a console which does
+    // 24-bit color as a sixteen-color one, and builds the writer to match, so
+    // every color the application sent was snapped to sixteen before being
+    // written.
+    bool legacyConsole {true};
 
     TPoint size {};
     CONSOLE_FONT_INFO lastFontInfo {};
