@@ -115,6 +115,9 @@ static void *getModuleProc(const char *modName, const char *procName)
 };
 
 // These methods are not available on DPMI32 and cannot be linked statically.
+// GetNumberOfConsoleMouseButtons joins the list for a second reason: it is Windows
+// 2000, and Borland's own import library has a stub for it, so calling it directly
+// links cleanly here and stops the program in the loader on Windows 98 and NT 4.
 
 static BOOL (WINAPI * pSetConsoleActiveScreenBuffer)(HANDLE);
 static BOOL (WINAPI * pOpenClipboard)(HWND);
@@ -122,6 +125,7 @@ static BOOL (WINAPI * pCloseClipboard)();
 static HANDLE (WINAPI * pSetClipboardData)(UINT, HANDLE);
 static HANDLE (WINAPI * pGetClipboardData)(UINT);
 static BOOL (WINAPI * pEmptyClipboard)();
+static BOOL (WINAPI * pGetNumberOfConsoleMouseButtons)(DWORD *);
 
 // Constructor for 16-bit version is in HARDWARE.ASM
 
@@ -182,6 +186,8 @@ THardwareInfo::THardwareInfo()
         (HANDLE (WINAPI *)(UINT)) getModuleProc("USER32", "GetClipboardData");
     pEmptyClipboard =
         (BOOL (WINAPI *)()) getModuleProc("USER32", "EmptyClipboard");
+    pGetNumberOfConsoleMouseButtons =
+        (BOOL (WINAPI *)(DWORD *)) getModuleProc("KERNEL32", "GetNumberOfConsoleMouseButtons");
 }
 
 THardwareInfo::~THardwareInfo()
@@ -320,6 +326,24 @@ Boolean THardwareInfo::windowed()
    call would then be doing real work rather than asking for a flush. */
 void THardwareInfo::redrawScreen()
 {
+}
+
+/* How many buttons the console mouse reports.  The answer decides whether tvision
+   bothers with the mouse at all, so it is worth asking; asking is the problem,
+   because the only API that knows is Windows 2000.  Where it is there, use it;
+   where it is not -- Windows 98, NT 4 -- the console still delivers mouse input,
+   with left and right, which is the answer the modern layer gives unconditionally
+   (source/platform/hardware.cpp).  Answering 0 here would be wrong in a specific
+   way: THWMouse::present() is buttonCount != 0, so a front that cannot ask would
+   look mouse-less and atui would lose the mouse on exactly the systems that have
+   one. */
+DWORD THardwareInfo::getButtonCount()
+{
+    DWORD buttons = 2;
+    if( !pGetNumberOfConsoleMouseButtons
+        || !pGetNumberOfConsoleMouseButtons( &buttons ) )
+        buttons = 2;
+    return buttons;
 }
 
 // Event functions.

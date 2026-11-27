@@ -252,13 +252,12 @@ inline void THardwareInfo::freeScreenBuffer( TScreenCell *buffer ) noexcept
 
 
 // Mouse functions.
-
-inline DWORD THardwareInfo::getButtonCount()
-{
-    DWORD num;
-    GetNumberOfConsoleMouseButtons(&num);
-    return num;
-}
+//
+// getButtonCount() is the front's to define -- source/tvision/hardwrvr.cpp, as in
+// the OS/2 and PM fronts -- rather than inline here: the only API that answers it
+// is Windows 2000, so the call has to go through a pointer resolved at run time,
+// and that pointer belongs with the driver rather than in a header every front
+// includes.
 
 inline void THardwareInfo::cursorOn()
 {
