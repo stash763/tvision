@@ -288,6 +288,40 @@ void THardwareInfo::screenWrite( ushort x, ushort y, CHAR_INFO *buf, DWORD len )
     WriteConsoleOutput( consoleHandle[cnOutput], buf, size, from, &to);
 }
 
+/* Is the "screen" a window of a desktop rather than the whole console?  No: the
+   console buffer is the screen, all of it, with no chrome belonging to anybody
+   else.  hardware.h asks every console front for False, and the modern layer gives
+   Windows the same answer (source/platform/hardware.cpp), which is the point -- the
+   two builds of atui that draw on a Windows console have to agree about whether the
+   menu-bar row is the application's to draw.  This file is where the answer lives
+   for this compiler because the classic driver's body, above and below, is inside
+   the __BORLANDC__ guard: an era build has no source/platform to define it in. */
+Boolean THardwareInfo::windowed()
+{
+    return False;
+}
+
+/* "Write the whole screen again, whether or not anything changed" -- hardware.h.
+   On this front there is nothing left to write, and the reason is in the two
+   functions above rather than in an assumption:
+     -- the writer does not buffer.  Every cell the classic layer draws reaches
+        WriteConsoleOutput in the call that draws it (TVWrite::L50 calls
+        screenWrite() for the topmost buffer without asking whether the cell is
+        already that colour);
+     -- so the console holds what the application last drew, which is what this
+        function is defined to put back.  What atui does when the screen and its
+        picture may have come apart is redraw the desktop, the menu bar and the
+        status line (src/tui/app.cpp's repaintScreen_()) and only then call this --
+        and that redraw is itself a full write through the function above.
+   The OS/2 drivers do have something to push, because there the driver keeps the
+   shadow of its own (hardwvos2.cpp's gDirty and flushCells()) and the session can
+   repaint behind it; a Win32 console has no picture of its own to disagree with.
+   A driver that ever buffers here has to make this write its buffer, and atui's
+   call would then be doing real work rather than asking for a flush. */
+void THardwareInfo::redrawScreen()
+{
+}
+
 // Event functions.
 
 BOOL THardwareInfo::getMouseEvent( MouseEventType& event )
