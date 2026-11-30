@@ -71,9 +71,9 @@
  *
  * Honest gaps, each saying so in the code rather than being silently absent: the
  * clipboard answers "not done"; a video-mode request is answered by the grid the
- * window already has; a window resize does not resize the grid yet, because that
- * wants a tvision layout pass and is the next step, not this one; and the
- * cross-thread half of interruptEventWait is the API's claim, not a measured one.
+ * window already has; and the cross-thread half of interruptEventWait is the
+ * API's claim, not a measured one. A resize does reach the application -- see
+ * applyClientSize -- and is measured on both hosts.
  */
 
 #if defined( __FLAT__ ) && defined( ATUI_WINUI )
@@ -82,6 +82,9 @@
 #define Uses_TEvent
 #define Uses_TScreen        // TDisplay: getScreenMode answers with its constants
 #define Uses_THardwareInfo
+#define Uses_TProgram       // tv.h takes this as the word that opens app.h, and
+                            // app.h is where resizeScreen lives -- the application
+                            // half of every size change (as in hardwspm.cpp)
 #define Uses_TSystemError
 #include <tvision/tv.h>     // and windows.h through compat's header, which is the
                             // include order every front in this tree uses
@@ -146,6 +149,11 @@ static Boolean            gFocused    = False;
 
 static int                gCellW      = 8;    // from the font, never from a table
 static int                gCellH      = 15;
+/* The grid this front answers with, and the only copy of that answer that
+ * matters: getScreenCols and getScreenRows below return these, and the console
+ * version of those inlines -- which read sbInfo -- is switched off by
+ * ATUI_WINUI, so sbInfo is written here for the header's sake and never read.
+ * Anything that changes the size changes these two, in one place. */
 static ushort             gCols       = kDefCols;
 static ushort             gRows       = kDefRows;
 
@@ -491,8 +499,9 @@ static void measureFont( HWND hWnd )
 }
 
 /* How many whole cells a client area of w by h covers, with the limits applied.
- * Split out of measureGrid because WM_SIZE needs to know what a resize *would*
- * mean without saying that the grid has moved. */
+ * Split out of measureGrid so a caller can ask what a size would mean before
+ * deciding to commit to it -- which is what applyClientSize does before it moves
+ * the grid, reallocates the shadow and tells the application. */
 static void gridFor( int w, int h, ushort *cols, ushort *rows )
 {
     int c = w / gCellW;
@@ -519,6 +528,61 @@ static void measureGrid( HWND hWnd )
 
     GetClientRect( hWnd, &rc );
     gridFor( rc.right - rc.left, rc.bottom - rc.top, &gCols, &gRows );
+}
+
+/* A size change the application can see.
+ *
+ * The order is the PM front's (hardwspm.cpp's resize), and each step is there
+ * because something downstream reads the one before it: work out the grid the new
+ * client area actually holds, retell the driver, reallocate the shadow to match,
+ * and only then tell tvision -- resizeScreen allocates the application's screen
+ * buffer from the hardware layer's numbers, so a grid that has not been retold
+ * yet buys a buffer of the wrong size; and the redraw it does writes cells
+ * through screenWrite, which must land in the new shadow rather than the freed
+ * one.
+ *
+ * WM_SIZE also arrives during CreateWindow, before there is an application, so
+ * the null test is the normal case for a window's first size rather than
+ * defensive padding. */
+static void applyClientSize( LONG clientW, LONG clientH )
+{
+    ushort cols, rows;
+
+    gridFor( clientW, clientH, &cols, &rows );
+    if( cols == gCols && rows == gRows )
+        return;
+
+    winLog( "resize: grid %dx%d -> %dx%d in a %ldx%ld client\n",
+            (int) gCols, (int) gRows, (int) cols, (int) rows,
+            (long) clientW, (long) clientH );
+
+    gCols = cols;
+    gRows = rows;
+    ensureShadow();
+
+    if( TProgram::application != 0 )
+        TProgram::application->resizeScreen( gCols, gRows );
+
+    /* The caret's cell may simply have stopped existing.  Clamping it keeps
+     * SetCaretPos inside the client area, which a caret at a cell the window no
+     * longer has would not. */
+    if( gCaretX >= gCols )
+        gCaretX = gCols - 1;
+    if( gCaretY >= gRows )
+        gCaretY = gRows - 1;
+    if( gCaretX < 0 )
+        gCaretX = 0;
+    if( gCaretY < 0 )
+        gCaretY = 0;
+    if( gCaretMade )
+        SetCaretPos( gCaretX * gCellW, gCaretY * gCellH );
+
+    /* And every pixel of the window is out of date: a grow in particular exposes
+     * a strip no cell covers, and asking for the whole client area is the honest
+     * request.  The paint follows on the next pump, from the shadow, which now
+     * holds what the application redrew. */
+    if( gWin != 0 )
+        InvalidateRect( gWin, 0, True );
 }
 
 /* ATUI_COLS and ATUI_ROWS override the grid, as on the PM front, so a fixed
@@ -738,29 +802,46 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
         return 0;
         }
 
-    case WM_SIZE:
-        /* The grid does not move here, and that is a decision rather than an
-         * omission.  The first version of this case called measureGrid(), which
-         * *assigned* gCols and gRows: the grid moved out from under a shadow that
-         * had not been reallocated and a tvision that had not been told, and the
-         * comment above it said the grid stayed.  What a resize has to do is
-         * measure, reallocate the shadow, and post the cmScreenChanged a console
-         * resize posts, in that order, with a layout pass behind it; until that
-         * exists the honest answer is to log what the new client area would hold
-         * and go on drawing the grid that is actually allocated. */
+    case WM_GETMINMAXINFO:
+        /* Dragging the window smaller than the smallest grid this driver will
+         * draw is something the window manager allows and the driver answers by
+         * drawing a grid that hangs off the client area; asking the window
+         * manager not to allow it is one structure, and it keeps the two
+         * definitions of "too small" the same.  The frame allowance is measured
+         * rather than assumed -- AdjustWindowRect on an empty rect is the frame's
+         * own size, which on the Windows 10 box is 16x39 and on Wine 8x34. */
         {
-        RECT rc;
-        ushort cols, rows;
+        MINMAXINFO *mmi = (MINMAXINFO *) lParam;
+        RECT frame;
+        LONG frameW, frameH;
 
-        GetClientRect( hWnd, &rc );
-        gridFor( rc.right - rc.left, rc.bottom - rc.top, &cols, &rows );
-        if( cols != gCols || rows != gRows )
-            winLog( "size %ldx%ld would hold %dx%d; drawing %dx%d until a resize "
-                    "reaches tvision\n",
-                    (long) (rc.right - rc.left), (long) (rc.bottom - rc.top),
-                    (int) cols, (int) rows, (int) gCols, (int) gRows );
+        SetRectEmpty( &frame );
+        AdjustWindowRect( &frame, (DWORD) GetWindowLong( hWnd, GWL_STYLE ), FALSE );
+        frameW = frame.right - frame.left;
+        frameH = frame.bottom - frame.top;
+        mmi->ptMinTrackSize.x = (LONG) kMinCols * gCellW + frameW;
+        mmi->ptMinTrackSize.y = (LONG) kMinRows * gCellH + frameH;
+        mmi->ptMaxTrackSize.x = (LONG) kMaxCols * gCellW + frameW;
+        mmi->ptMaxTrackSize.y = (LONG) kMaxRows * gCellH + frameH;
         return 0;
         }
+
+    case WM_SIZE:
+        /* A size change goes all the way through -- grid, shadow, tvision's
+         * buffer and layout -- in applyClientSize.  Minimising is not a size
+         * change worth acting on: the client area of a minimised window is the
+         * icon's size, and rebuilding the screen at the minimum grid for the
+         * duration of a minimise would throw away what the user was looking at
+         * in order to prepare a screen nobody can see.  The window comes back at
+         * its own size, and that resize arrives normally. */
+        if( wParam != SIZE_MINIMIZED )
+            {
+            RECT rc;
+
+            GetClientRect( hWnd, &rc );
+            applyClientSize( rc.right - rc.left, rc.bottom - rc.top );
+            }
+        return 0;
 
     case WM_SETFOCUS:
         gFocused = True;
