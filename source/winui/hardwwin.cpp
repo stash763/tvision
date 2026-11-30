@@ -1356,6 +1356,13 @@ void THardwareInfo::waitForEvents( int timeoutMs ) noexcept
         }
     if( gClosed && GetTickCount() - gClosedMs >= (unsigned long) kQuitForceMs )
         {
+        /* Measured on the target with a harness told to be deaf (tvhello's
+         * ATUI_IGNORE_QUIT): destroy, quit key sent, then this line, and the
+         * process ends.  Nothing after this runs -- ExitProcess skips the C++
+         * destructors, so the destructor's closing "done:" line never appears
+         * when this path is taken.  That is why winLog flushes every line: the
+         * log is the only record this exit leaves, and it has to be complete up
+         * to the moment of the decision rather than complete at exit. */
         winLog( "force exit\n" );
         ExitProcess( 0 );
         }
@@ -1383,6 +1390,22 @@ void THardwareInfo::waitForEvents( int timeoutMs ) noexcept
             else if( (long) (deadline - GetTickCount()) <= 0 )
                 break;          // the whole timeout is spent; nothing more to wait
             wait = deadline - GetTickCount();
+            }
+        if( gClosed )
+            {
+            /* A thread that has had PostQuitMessage called in it does not go back
+             * to waiting: MsgWaitForMultipleObjects answers immediately, every
+             * time, for as long as the thread lives.  While the window is up that
+             * costs nothing, because the loop has messages to act on; once the
+             * window is destroyed it is a core-burning spin with nothing to do,
+             * measured as 6000 round trips of this loop in under a second after
+             * the close box.  On a 486 that is not an inefficiency but a frozen
+             * machine, and it is happening precisely while the grace period below
+             * counts down.  There is no input to wait for with no window, so the
+             * wait becomes a real one, short enough that the force exit is still
+             * checked at its own pace. */
+            Sleep( wait == INFINITE || wait > 20 ? 20 : wait );
+            continue;
             }
         MsgWaitForMultipleObjects( 0, 0, False, wait, QS_ALLINPUT );
         }
