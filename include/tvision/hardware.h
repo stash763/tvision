@@ -188,7 +188,23 @@ inline THardwareInfo::PlatformType THardwareInfo::getPlatform() noexcept
     return platform;
 }
 
-#ifdef __BORLANDC__
+/* The console bodies of the ten functions below are this compiler's Win32
+   console front: every other compiler takes them out of line (source/platform/
+   hardware.cpp for the modern layer, hardwvos2.cpp and hardwspm.cpp for the two
+   OS/2 ones), Borland's classic driver is the one that answers them here.  They
+   are all console calls on the console's own handles, so a front that draws in a
+   window instead of a console screen buffer has its own answers to give -- and
+   needs the linker to pick its function rather than an inline console call
+   sitting in the middle of its object code.
+
+   ATUI_WINUI is that "and", and it is deliberately a build-wide marker rather
+   than the driver file's own (the OS/2 PM front marks one file, and can, because
+   in that tree no inline body is competing): the whole image is a windowed one or
+   it is a console one, and a translation unit compiled without the mark would
+   inline a console call and link cleanly against a windowed driver it never
+   asked.  One front per image, chosen once, is the same rule the build enforces
+   by putting exactly one driver object in the link.  */
+#if defined( __BORLANDC__ ) && !defined( ATUI_WINUI )
 // Caret functions.
 
 inline ushort THardwareInfo::getCaretSize() noexcept
@@ -268,7 +284,12 @@ inline void THardwareInfo::cursorOff()
 {
     SetConsoleMode( consoleHandle[cnInput], consoleMode & ~ENABLE_MOUSE_INPUT );
 }
-#endif // __BORLANDC__
+#endif // __BORLANDC__ && !ATUI_WINUI
+/* With the mark set, these ten -- getCaretSize, isCaretVisible, getScreenRows,
+   getScreenCols, clearScreen, flushScreen, allocateScreenBuffer,
+   freeScreenBuffer, cursorOn, cursorOff -- are the front's to define, next to the
+   ones every compiler leaves out of line.  hardwwin.cpp is where they are for a
+   windowed Windows image. */
 
 
 // Event functions.

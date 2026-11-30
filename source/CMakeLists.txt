@@ -3,6 +3,17 @@
 file(GLOB_RECURSE TVSOURCE "${CMAKE_CURRENT_LIST_DIR}/*/*.cpp")
 list(REMOVE_ITEM TVSOURCE "${CMAKE_CURRENT_LIST_DIR}/tvision/geninc.cpp")
 
+# The Win32 GUI hardware front (tvision/source/winui/hardwwin.cpp) is a second
+# front for this layer rather than part of it: an image carries exactly one, and
+# a library that contains both is a link order deciding which one a windowed
+# program talks to.  The Windows GUI build compiles it and leaves classic/hardwrvr.cpp
+# out; see WINDOWS_PORT.md P7.  A file(GLOB) is why it has to be said here as
+# well: this directory is globbed, so a front that is merely present is built
+# into every target on every platform, and <windows.h> ends up in a Linux
+# compile.  Measured that way once already.
+file(GLOB TV_WINUI "${CMAKE_CURRENT_LIST_DIR}/winui/*.cpp")
+list(REMOVE_ITEM TVSOURCE ${TV_WINUI})
+
 add_library(${PROJECT_NAME} STATIC ${TVSOURCE})
 add_library(${PROJECT_NAME}::${PROJECT_NAME} ALIAS ${PROJECT_NAME})
 
