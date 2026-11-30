@@ -1510,21 +1510,85 @@ void THardwareInfo::interruptEventWait() noexcept
         PostMessage( gWin, WM_NULL, 0, 0 );
 }
 
-/* The clipboard.  Windows has one, it is reachable from here, and this front has
- * not wired it.  False is the answer that says so, and tvision keeps whatever it
- * does with no clipboard rather than showing something invented.  The console
- * front's implementation -- CF_OEMTEXT through pointers resolved at run time --
- * is the model and the work. */
+/* The clipboard: CF_OEMTEXT, the format the console front uses, because what this
+ * front can offer is the byte its grid holds and those bytes are the OEM code page
+ * they were drawn from.
+ *
+ * The console front reaches these through pointers resolved at run time
+ * (getModuleProc("USER32", "OpenClipboard") and friends).  This one calls them
+ * directly, and that difference has a reason rather than being a slip: that driver
+ * exists to survive console configurations where an export may be missing and the
+ * image has to start anyway, while a windowed image has already bound itself to
+ * USER32 in order to have a window at all, and these five entry points are older
+ * than that library's name.  What is copied from the console front is the
+ * discipline instead: memory handed to SetClipboardData is GMEM_MOVEABLE and
+ * belongs to the system from that call onwards, the block read back is locked only
+ * for as long as the accept callback runs, and the clipboard is closed on every
+ * path out.
+ *
+ * A Win16 front will not inherit this shape: a 3.1 clipboard has no CF_OEMTEXT, so
+ * the format question has to be asked again there rather than recompiled. */
 BOOL THardwareInfo::setClipboardText( TStringView text ) noexcept
 {
-    (void) text;
-    return False;
+    if( text.empty() )
+        return False;
+
+    if( !OpenClipboard( gWin ) )
+        {
+        winLog( "clipboard: OpenClipboard failed, error %lu\n",
+                (unsigned long) GetLastError() );
+        return False;
+        }
+
+    BOOL result = False;
+    HGLOBAL data = GlobalAlloc( GMEM_MOVEABLE, text.size() + 1 );
+    char *bytes = data != 0 ? (char *) GlobalLock( data ) : 0;
+
+    if( bytes != 0 )
+        {
+        memcpy( bytes, text.data(), text.size() );
+        bytes[ text.size() ] = '\0';
+        GlobalUnlock( data );
+        if( EmptyClipboard() )
+            {
+            result = SetClipboardData( CF_OEMTEXT, data ) != 0;
+            if( result )
+                data = 0;       // the system owns it from the call, not the caller
+            }
+        }
+    CloseClipboard();
+    if( data != 0 )
+        GlobalFree( data );
+    winLog( "clipboard: wrote %lu bytes, %d\n",
+            (unsigned long) text.size(), (int) result );
+    return result;
 }
 
 BOOL THardwareInfo::requestClipboardText( void (&accept)( TStringView ) ) noexcept
 {
-    (void) accept;
-    return False;
+    if( !OpenClipboard( gWin ) )
+        {
+        winLog( "clipboard: OpenClipboard failed, error %lu\n",
+                (unsigned long) GetLastError() );
+        return False;
+        }
+
+    BOOL result = False;
+    HGLOBAL data = GetClipboardData( CF_OEMTEXT );
+
+    if( data != 0 )
+        {
+        char *bytes = (char *) GlobalLock( data );
+        if( bytes != 0 )
+            {
+            accept( TStringView( bytes, strlen( bytes ) ) );
+            GlobalUnlock( data );
+            result = True;
+            }
+        }
+    CloseClipboard();
+    winLog( "clipboard: read %d\n", (int) result );
+    return result;
 }
 
 //
