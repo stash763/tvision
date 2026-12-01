@@ -69,11 +69,11 @@
  *     because these headers are older than the hardware (both measured as
  *     "undefined symbol" from the compiler).
  *
- * Honest gaps, each saying so in the code rather than being silently absent: the
- * clipboard answers "not done"; a video-mode request is answered by the grid the
- * window already has; and the cross-thread half of interruptEventWait is the
- * API's claim, not a measured one. A resize does reach the application -- see
- * applyClientSize -- and is measured on both hosts.
+ * Honest gaps, each saying so in the code rather than being silently absent: a
+ * video-mode request is answered by the grid the window already has, and the
+ * cross-thread half of interruptEventWait is the API's claim, not a measured one.
+ * A resize does reach the application -- see applyClientSize -- and so does the
+ * clipboard, both measured on two hosts.
  */
 
 #if defined( __FLAT__ ) && defined( ATUI_WINUI )
