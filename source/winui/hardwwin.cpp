@@ -95,6 +95,7 @@
 #include <stdarg.h>
 
 #include "keycvt.h"         // the four scan-code tables: one copy, every front
+#include "tui/pmdialogs.h"  // the dialog kit: gPmDialogs, pmDialogsInstall()
 
 enum
     {
@@ -221,7 +222,20 @@ static void openLog()
         gLog = fopen( "hardwwin.log", "w" );
 }
 
-static void winLog( const char *fmt, ... )
+/* The log, and the frame window: the two things the driver's other translation
+ * unit is allowed to ask for.
+ *
+ * The dialog unit (dialogs.cpp) needs the frame to own its dialogs -- an owner
+ * is what keeps a dialog above the screen it belongs to and disables the frame
+ * behind it -- and needs to write into the one log, because a dialog's evidence
+ * has to interleave with the driver's to be read at all: "the box was open when
+ * this resize arrived" is a sentence about two files and belongs in one place.
+ *
+ * Both are extern "C" with a winui prefix, which is how hardwspm.cpp and
+ * pmdlg.cpp say the same thing to each other (pmFrameWindow, and one log file
+ * between them); a C++ name would work here, where the two objects are always
+ * linked together, and does not buy anything the C name does not. */
+extern "C" void winuiLog( const char *fmt, ... )
 {
     va_list ap;
 
@@ -231,6 +245,26 @@ static void winLog( const char *fmt, ... )
     vfprintf( gLog, fmt, ap );
     va_end( ap );
     fflush( gLog );
+}
+
+extern "C" HWND winuiFrameWindow( void )
+{
+    return gWin;
+}
+
+/* A trace of the frame's own messages, on while a native dialog is up.  It
+ * exists because a modal box that dismisses itself is the hardest thing in this
+ * file to diagnose: the box's messages belong to the system's dialog procedure
+ * and never come here, but the frame's do -- and an owner window that loses its
+ * window loses the dialog with it.  With the flag set, every message the frame
+ * is asked about goes in the log, which is how "who closed it" becomes a line
+ * rather than a theory.  Gated by the dialog unit rather than always on, because
+ * a driver that logs every paint is a driver whose log nobody reads. */
+static int gTraceFrame = 0;
+
+extern "C" void winuiTraceFrameMessages( int on )
+{
+    gTraceFrame = on;
 }
 
 //
@@ -342,7 +376,7 @@ static int cellsToWide( const uchar *ch, int len, WCHAR *wide )
     if( sWarned < 3 )
         {
         ++sWarned;
-        winLog( "paint: code page 437 unavailable, error %lu: drawing bytes as-is\n",
+        winuiLog( "paint: code page 437 unavailable, error %lu: drawing bytes as-is\n",
                 (unsigned long) GetLastError() );
         }
     for( i = 0; i < len; ++i )
@@ -434,7 +468,7 @@ static void makeCaret()
         if( CreateCaret( gWin, 0, gCellW, gCellH ) != 0 )
             gCaretMade = True;
         else
-            winLog( "caret: CreateCaret failed, error %lu\n",
+            winuiLog( "caret: CreateCaret failed, error %lu\n",
                     (unsigned long) GetLastError() );
         }
     SetCaretPos( gCaretX * gCellW, gCaretY * gCellH );
@@ -480,18 +514,18 @@ static void measureFont( HWND hWnd )
         {
         w = tm.tmAveCharWidth;
         h = tm.tmHeight;
-        winLog( "font: %s %dx%d (ave %d, height %d, pitch 0x%02X, charset %d)\n",
+        winuiLog( "font: %s %dx%d (ave %d, height %d, pitch 0x%02X, charset %d)\n",
                 face, w, h, tm.tmAveCharWidth, tm.tmHeight, tm.tmPitchAndFamily,
                 tm.tmCharSet );
         }
     else
-        winLog( "font: GetTextMetrics failed, error %lu\n",
+        winuiLog( "font: GetTextMetrics failed, error %lu\n",
                 (unsigned long) GetLastError() );
     ReleaseDC( hWnd, dc );
 
     if( w < kCellWMin || w > kCellWMax || h < kCellHMin || h > kCellHMax )
         {
-        winLog( "font: %dx%d is not a cell; keeping %dx%d\n", w, h, gCellW, gCellH );
+        winuiLog( "font: %dx%d is not a cell; keeping %dx%d\n", w, h, gCellW, gCellH );
         return;
         }
     gCellW = w;
@@ -552,7 +586,7 @@ static void applyClientSize( LONG clientW, LONG clientH )
     if( cols == gCols && rows == gRows )
         return;
 
-    winLog( "resize: grid %dx%d -> %dx%d in a %ldx%ld client\n",
+    winuiLog( "resize: grid %dx%d -> %dx%d in a %ldx%ld client\n",
             (int) gCols, (int) gRows, (int) cols, (int) rows,
             (long) clientW, (long) clientH );
 
@@ -602,7 +636,7 @@ static void applyEnvGrid()
         /* Refusing an explicit request out loud.  Silently keeping the default
          * is how "I set ATUI_COLS=250 and nothing happened" becomes an hour. */
         else
-            winLog( "ATUI_COLS=%d is not between %d and %d: keeping %d\n",
+            winuiLog( "ATUI_COLS=%d is not between %d and %d: keeping %d\n",
                     n, kMinCols, kMaxCols, (int) gCols );
         }
     env = getenv( "ATUI_ROWS" );
@@ -612,7 +646,7 @@ static void applyEnvGrid()
         if( n >= kMinRows && n <= kMaxRows )
             gRows = (ushort) n;
         else
-            winLog( "ATUI_ROWS=%d is not between %d and %d: keeping %d\n",
+            winuiLog( "ATUI_ROWS=%d is not between %d and %d: keeping %d\n",
                     n, kMinRows, kMaxRows, (int) gRows );
         }
 }
@@ -632,7 +666,7 @@ static void queueKey( const TEvent &event )
         if( sFull < 3 )
             {
             ++sFull;
-            winLog( "keys: queue full, oldest dropped\n" );
+            winuiLog( "keys: queue full, oldest dropped\n" );
             }
         gKeyHead = (gKeyHead + 1) % kKeyQueue;
         --gKeyCount;
@@ -643,7 +677,7 @@ static void queueKey( const TEvent &event )
         /* What the application is told, in the same breath as what the platform
          * sent: the three numbers each side of the translation, so a key that
          * means the wrong thing can be traced to the step that changed it. */
-        winLog( "key %ld: vk=%u scan=%02X ch=%02X state=%04X -> keyCode=%04X\n",
+        winuiLog( "key %ld: vk=%u scan=%02X ch=%02X state=%04X -> keyCode=%04X\n",
                 (long) (gKeysIn + 1), gStashVk, gStashScan,
                 event.keyDown.charScan.charCode, event.keyDown.controlKeyState,
                 event.keyDown.keyCode );
@@ -786,6 +820,10 @@ static uchar oemByteFor( WCHAR ch )
 
 static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam )
 {
+    /* See winuiTraceFrameMessages: only spoken while a native dialog is up. */
+    if( gTraceFrame )
+        winuiLog( "frame msg %04X wParam %lX\n", msg, (unsigned long) wParam );
+
     switch( msg )
         {
     case WM_PAINT:
@@ -796,7 +834,7 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
 
         paintWindow( hWnd, dc );
         if( gPaints <= 3 || gPaints % 256 == 0 )
-            winLog( "paint #%lu in %lu ms (%lu runs total)\n", gPaints,
+            winuiLog( "paint #%lu in %lu ms (%lu runs total)\n", gPaints,
                     (unsigned long) (GetTickCount() - before), gRuns );
         EndPaint( hWnd, &ps );
         return 0;
@@ -937,7 +975,7 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
         if( gWin == hWnd )
             gWin = 0;
         gWinUp = False;
-        winLog( "destroy: the window is gone\n" );
+        winuiLog( "destroy: the window is gone\n" );
         PostQuitMessage( 0 );
         return 0;
         }
@@ -998,7 +1036,7 @@ THardwareInfo::THardwareInfo() noexcept
                         | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 
     openLog();
-    winLog( "hardwwin: the windowed front starts\n" );
+    winuiLog( "hardwwin: the windowed front starts\n" );
 
     /* Not the DPMI32 path hardwrvr.cpp takes: plWinNT is the name this header
        gives to a real Win32 process.  getPlatform has one reader, getScreenMode,
@@ -1039,7 +1077,7 @@ THardwareInfo::THardwareInfo() noexcept
     wc.lpszClassName = "atui";
     if( !RegisterClass( &wc ) )
         {
-        winLog( "RegisterClass failed, error %lu\n",
+        winuiLog( "RegisterClass failed, error %lu\n",
                 (unsigned long) GetLastError() );
         return;
         }
@@ -1051,7 +1089,7 @@ THardwareInfo::THardwareInfo() noexcept
     want.right = (LONG) gCols * gCellW;
     want.bottom = (LONG) gRows * gCellH;
     AdjustWindowRect( &want, style, FALSE );
-    winLog( "asking for %ldx%ld client (%ldx%ld window) for a %dx%d grid\n",
+    winuiLog( "asking for %ldx%ld client (%ldx%ld window) for a %dx%d grid\n",
             (long) (gCols * gCellW), (long) (gRows * gCellH),
             (long) (want.right - want.left), (long) (want.bottom - want.top),
             (int) gCols, (int) gRows );
@@ -1062,7 +1100,7 @@ THardwareInfo::THardwareInfo() noexcept
                          0, 0, gInstance, 0 );
     if( gWin == 0 )
         {
-        winLog( "CreateWindow failed, error %lu\n", (unsigned long) GetLastError() );
+        winuiLog( "CreateWindow failed, error %lu\n", (unsigned long) GetLastError() );
         return;
         }
 
@@ -1073,7 +1111,7 @@ THardwareInfo::THardwareInfo() noexcept
      * request it is or is not the answer to. */
     measureGrid( gWin );
     if( !ensureShadow() )
-        winLog( "no shadow for a %dx%d grid: nothing can be drawn\n",
+        winuiLog( "no shadow for a %dx%d grid: nothing can be drawn\n",
                 (int) gCols, (int) gRows );
 
     sbInfo.dwSize.X = (SHORT) gCols;
@@ -1088,15 +1126,26 @@ THardwareInfo::THardwareInfo() noexcept
     ShowWindow( gWin, SW_SHOWNORMAL );
     UpdateWindow( gWin );    // the first paint, before the first wait
     gWinUp = True;
+
+    /* The native dialogs become available with the window, and not before: every
+     * one of them is owned by that window, and a kit installed without a frame
+     * would be a kit whose dialogs have no screen to sit on.  The application is
+     * not constructed yet at this point -- the driver's constructor runs inside
+     * TApplication's -- which is exactly how the PM front does it and exactly
+     * what the kit's null-until-installed rule is for: an application that is
+     * built without this front reads a null pointer forever and draws its own
+     * tvision dialogs. */
+    if( gWinUp )
+        pmDialogsInstall();
     GetClientRect( gWin, &want );
-    winLog( "window: grid %dx%d cells of %dx%d, client %ldx%ld\n",
+    winuiLog( "window: grid %dx%d cells of %dx%d, client %ldx%ld\n",
             (int) gCols, (int) gRows, gCellW, gCellH,
             (long) (want.right - want.left), (long) (want.bottom - want.top) );
 }
 
 THardwareInfo::~THardwareInfo()
 {
-    winLog( "done: %lu paints, %lu runs, %lu keys, %lu waits\n",
+    winuiLog( "done: %lu paints, %lu runs, %lu keys, %lu waits\n",
             gPaints, gRuns, gKeysIn, gWaits );
     restoreConsole();
     if( gWin != 0 )
@@ -1199,7 +1248,7 @@ void THardwareInfo::setScreenMode( ushort mode ) noexcept
     if( sAsked < 3 )
         {
         ++sAsked;
-        winLog( "setScreenMode(0x%04X): the grid stays %dx%d\n", mode,
+        winuiLog( "setScreenMode(0x%04X): the grid stays %dx%d\n", mode,
                 (int) gCols, (int) gRows );
         }
 }
@@ -1235,7 +1284,7 @@ void THardwareInfo::flushScreen() noexcept
         if( sRefuse < 4 )
             {
             ++sRefuse;
-            winLog( "flush refuse shadow %ux%u grid %ux%u\n",
+            winuiLog( "flush refuse shadow %ux%u grid %ux%u\n",
                     (unsigned) gShadowCols, (unsigned) gShadowRows,
                     (unsigned) gCols, (unsigned) gRows );
             }
@@ -1327,7 +1376,7 @@ void THardwareInfo::setUpConsole() noexcept
          * window does not already need: a full invalidate is the honest repair. */
         InvalidateRect( gWin, 0, True );
         }
-    winLog( "setUpConsole: grid %dx%d, window %s\n", (int) gCols, (int) gRows,
+    winuiLog( "setUpConsole: grid %dx%d, window %s\n", (int) gCols, (int) gRows,
             gWinUp ? "up" : "absent" );
 }
 
@@ -1417,7 +1466,7 @@ void THardwareInfo::waitForEvents( int timeoutMs ) noexcept
 
     ++gWaits;
     if( gWaits <= 5 || gWaits % 512 == 0 )
-        winLog( "wait #%ld t=%d dirty=%lu keys=%d mouse=%d\n", gWaits, timeoutMs,
+        winuiLog( "wait #%ld t=%d dirty=%lu keys=%d mouse=%d\n", gWaits, timeoutMs,
                 gDirtyCount, gKeyCount, gMouseCount );
 
     /* A closed window ends the application, the way the PM front does it and for
@@ -1433,7 +1482,7 @@ void THardwareInfo::waitForEvents( int timeoutMs ) noexcept
         makeKeyEvent( event, 0, 0x2D, kbAltShift );
         if( event.keyDown.keyCode != kbNoKey )
             queueKey( event );
-        winLog( "quit key sent\n" );
+        winuiLog( "quit key sent\n" );
         }
     if( gClosed && GetTickCount() - gClosedMs >= (unsigned long) kQuitForceMs )
         {
@@ -1441,10 +1490,10 @@ void THardwareInfo::waitForEvents( int timeoutMs ) noexcept
          * ATUI_IGNORE_QUIT): destroy, quit key sent, then this line, and the
          * process ends.  Nothing after this runs -- ExitProcess skips the C++
          * destructors, so the destructor's closing "done:" line never appears
-         * when this path is taken.  That is why winLog flushes every line: the
+         * when this path is taken.  That is why winuiLog flushes every line: the
          * log is the only record this exit leaves, and it has to be complete up
          * to the moment of the decision rather than complete at exit. */
-        winLog( "force exit\n" );
+        winuiLog( "force exit\n" );
         ExitProcess( 0 );
         }
 
@@ -1535,7 +1584,7 @@ BOOL THardwareInfo::setClipboardText( TStringView text ) noexcept
 
     if( !OpenClipboard( gWin ) )
         {
-        winLog( "clipboard: OpenClipboard failed, error %lu\n",
+        winuiLog( "clipboard: OpenClipboard failed, error %lu\n",
                 (unsigned long) GetLastError() );
         return False;
         }
@@ -1559,7 +1608,7 @@ BOOL THardwareInfo::setClipboardText( TStringView text ) noexcept
     CloseClipboard();
     if( data != 0 )
         GlobalFree( data );
-    winLog( "clipboard: wrote %lu bytes, %d\n",
+    winuiLog( "clipboard: wrote %lu bytes, %d\n",
             (unsigned long) text.size(), (int) result );
     return result;
 }
@@ -1568,7 +1617,7 @@ BOOL THardwareInfo::requestClipboardText( void (&accept)( TStringView ) ) noexce
 {
     if( !OpenClipboard( gWin ) )
         {
-        winLog( "clipboard: OpenClipboard failed, error %lu\n",
+        winuiLog( "clipboard: OpenClipboard failed, error %lu\n",
                 (unsigned long) GetLastError() );
         return False;
         }
@@ -1587,7 +1636,7 @@ BOOL THardwareInfo::requestClipboardText( void (&accept)( TStringView ) ) noexce
             }
         }
     CloseClipboard();
-    winLog( "clipboard: read %d\n", (int) result );
+    winuiLog( "clipboard: read %d\n", (int) result );
     return result;
 }
 
