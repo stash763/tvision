@@ -1,0 +1,32 @@
+/* tvision/source/winui/dialogs.rc -- the dialog templates of the Win32 windowed
+   front, compiled by brcc32 into the image (see tools/bcc/bcc-run.sh gui-build,
+   which runs the compiler and puts the .res in tlink32's resource group).
+
+   The Microsoft RC dialect with named constants, which is what brcc32 was
+   measured to accept -- the deliberate opposite of tools/os2/atuipm.rc, whose
+   box's RC/2 was only ever shown bare numbers.  The two fronts' templates are
+   therefore spelled differently on purpose; what they share is the control
+   numbers in dlgres.h and the C interface in src/tui/pmdialogs.h, which is the
+   level at which they are supposed to agree.
+
+   Sizes are in dialog units, which scale with the FONT below rather than with the
+   screen: 8 point "MS Sans Serif" is the font a Win32 dialog has always had, on
+   the era targets as on a modern one, and the probe (tools/bcc/probe_res.cpp)
+   exists to show the template arriving intact -- it reports the units the system
+   read, which is the number to believe rather than a screenshot. */
+
+#include <windows.h>
+#include "dlgres.h"
+
+DLG_SWITCH_MODEL DIALOG DISCARDABLE 0, 0, 240, 180
+STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "atui - Switch model"
+FONT 8, "MS Sans Serif"
+BEGIN
+    LTEXT   "Pick the model to use for the next request:",
+                    IDC_MODEL_HINT, 7, 7, 226, 10
+    LISTBOX IDC_MODEL_LIST, 7, 21, 226, 140,
+                            LBS_NOTIFY | WS_BORDER | WS_VSCROLL
+    DEFPUSHBUTTON "OK", IDOK, 60, 167, 60, 16
+    PUSHBUTTON "Cancel", IDCANCEL, 120, 167, 60, 16
+END

@@ -20,21 +20,32 @@
    the application's tvision path runs for it; growing this file is adding a
    field.
 
-   What the mechanism is, in the one place it differs from PM: there is no
-   resource compiler in this build yet, so a dialog that can be said with
-   MessageBox is said with MessageBox -- which is precisely how the About box is
-   described in the application's own comment ("a message box is a dialog, and an
-   About is a message") and how pmdlg.cpp implements it with WinMessageBox.  The
-   dialogs that need controls -- a list, fields, a form -- will need either a
-   template in a resource or one built in memory, and that is the question the
-   next field raises, not this one.
+   What the mechanism is, in the one place it differs from PM: a dialog that can be
+   said with MessageBox is said with MessageBox -- which is precisely how the About box
+   is described in the application's own comment ("a message box is a dialog, and an
+   About is a message") and how pmdlg.cpp implements it with WinMessageBox.  A dialog
+   with controls comes from a template instead: dialogs.rc, compiled by brcc32 and put
+   into the image by tlink32's resource group, with the control numbers shared between
+   the template and this file by dlgres.h because a number that disagrees is not a
+   compile error -- the dialog is built from the template's number, the code asks for
+   its own, and the answer is a null window handle at run time.  PM builds its dialogs
+   in memory from C structures, which is the other way to spell the same widget, so the
+   two fronts agree at the C interface in src/tui/pmdialogs.h and not in how a window is
+   described.  tools/bcc/bcc-run.sh res-probe is the measurement that this front's way
+   works end to end.
 
-   Two facts to keep in mind when the next field is added.  This front's text is
-   bytes in the OEM code page, and MessageBoxA hands those bytes to the system to
-   interpret in the current OEM page -- which is CP437 on the targets we can
-   measure and whatever the user's locale says on a modern desktop; the driver's
-   own painting does not go through that assumption, because it converts CP437 to
-   UTF-16 itself and calls ExtTextOutW.
+   Two facts about the front rather than about any one dialog.  This front's text is
+   bytes in CP437 -- the tvision buffer it is handed -- but an A-suffixed call reads
+   bytes through the ANSI page, not the OEM one, and that is measured rather than
+   reasoned: on the Windows 10 target, where GetACP answers 1252 and GetOEMCP answers
+   437, a list row handed to LB_ADDSTRING with the byte 0x80 came back through the
+   accessibility interface as U+20AC, the euro sign CP1252 gives for that byte, where
+   CP437 would have given e-acute.  The driver's own painting is not exposed to it,
+   because it converts CP437 to UTF-16 itself and calls ExtTextOutW; a dialog that is
+   to show the same glyphs as the grid has to make the same conversion and go through
+   the W entry points, which is the thing to do when a dialog's text turns out to
+   carry anything above 0x7f -- and, since model names and prompts come from a config
+   file the user writes, it will turn out.
 
    And a modal box runs a message loop of its own, which suspends the application's
    event loop for the duration exactly as a tvision modal dialog does -- with the
@@ -60,6 +71,7 @@
 #include <stdio.h>
 
 #include "tui/pmdialogs.h"
+#include "dlgres.h"         // the control numbers dialogs.rc builds the template with
 
 /* The driver's two offers: the frame to own a dialog, and the one log to say so
  * in.  See hardwwin.cpp, where both are defined. */
@@ -100,23 +112,152 @@ static int winAboutDialog( void )
     return shown;       // 0 asks the application to draw its tvision box
 }
 
+/* -------------------------------------------------------- switch model ---- */
+
+/* The provider list, chosen from a list box: the same dialog pmdlg.cpp puts up on
+ * OS/2, and the application's half is the same four functions (pmModelCount,
+ * pmModelLabel, pmModelActive, pmModelChosen), because the list, the mark on the
+ * active one and the switch itself are application knowledge and not the front's.
+ *
+ * The instance handle for the template is the exe's own: the resource is linked
+ * into the image rather than into a library, so the module that was loaded is the
+ * module that holds it, and GetModuleHandle(0) is how a driver that never saw
+ * WinMain's hInstance finds out which module that was.  WinMain's handle could be
+ * parked by the driver instead; that is one more piece of state to be wrong about,
+ * for a call that already has an answer.
+ *
+ * Two ways to accept, because a list box invites both: OK, and a double click on a
+ * row.  Two ways to refuse -- Cancel and the close box -- and a third, quieter: OK
+ * with nothing selected, which the PM front refuses to act on and this one does
+ * too, since "switch to nothing" is not something the application could carry out. */
+static int gModelChosenIndex;     // out of the dialog procedure, which has no
+                                  // other way to hand a number back
+
+static BOOL CALLBACK switchModelProc( HWND hDlg, UINT msg, WPARAM wParam,
+                                      LPARAM lParam )
+{
+    HWND list;
+
+    (void) lParam;
+
+    switch( msg )
+        {
+    case WM_INITDIALOG:
+        list = GetDlgItem( hDlg, IDC_MODEL_LIST );
+        if( list != 0 )
+            {
+            const int count = pmModelCount();
+            int i;
+
+            for( i = 0; i < count; ++i )
+                SendMessageA( list, LB_ADDSTRING, 0, (LPARAM) pmModelLabel( i ) );
+
+            const int active = pmModelActive();
+            if( active >= 0 && active < count )
+                SendMessage( list, LB_SETCURSEL, (WPARAM) active, 0 );
+            winuiLog( "dialog: switch model, %d row(s), active %d\n", count, active );
+            }
+        return TRUE;
+
+    case WM_COMMAND:
+        switch( LOWORD( wParam ) )
+            {
+        case IDOK:
+            list = GetDlgItem( hDlg, IDC_MODEL_LIST );
+            {
+            const int sel = (int) SendMessage( list, LB_GETCURSEL, 0, 0 );
+
+            if( sel == LB_ERR || sel < 0 )
+                {
+                /* Stay in the dialog.  A modal box that closes on an empty
+                 * selection has told the user it did something. */
+                winuiLog( "dialog: switch model accepted with nothing selected\n" );
+                return TRUE;
+                }
+            gModelChosenIndex = sel;
+            winuiLog( "dialog: switch model accepted row %d\n", sel );
+            EndDialog( hDlg, IDOK );
+            return TRUE;
+            }
+
+        case IDCANCEL:
+            EndDialog( hDlg, IDCANCEL );
+            return TRUE;
+
+        case IDC_MODEL_LIST:
+            /* A list box reports a double click under its own id, with the
+             * notification in the high word; turning it into an OK is what makes
+             * the two acceptance paths share the empty-selection test.  The other
+             * notifications this list box sends -- a selection change on every
+             * click -- are answered FALSE: the dialog proc's TRUE means "I have
+             * finished with this message", and saying that about messages the
+             * dialog does nothing with is a claim this code would not keep. */
+            if( HIWORD( wParam ) == LBN_DBLCLK )
+                {
+                SendMessage( hDlg, WM_COMMAND, MAKEWPARAM( IDOK, 0 ), 0 );
+                return TRUE;
+                }
+            return FALSE;
+            }
+        return FALSE;
+
+    case WM_CLOSE:
+        EndDialog( hDlg, IDCANCEL );
+        return TRUE;
+        }
+    return FALSE;
+}
+
+static int winSwitchModelDialog( void )
+{
+    /* Nothing to choose from is not a dialog: PM's front answers 0 for that state
+     * and the application's tvision path runs, and a Windows front that instead
+     * opened an empty box would be an argument with the OS/2 build about a state the
+     * application can reach (a config with no providers).  0 means "I have nothing
+     * for this", which is the whole point of the kit being a table of tests. */
+    if( pmModelCount() == 0 )
+        {
+        winuiLog( "dialog: switch model declined, no models\n" );
+        return 0;
+        }
+
+    if( winuiFrameWindow() == 0 )
+        {
+        winuiLog( "dialog: switch model refused, no frame\n" );
+        return 0;
+        }
+
+    winuiLog( "dialog: switch model opening\n" );
+    const int answer = DialogBoxParamA( GetModuleHandle( 0 ),
+                                        MAKEINTRESOURCE( DLG_SWITCH_MODEL ),
+                                        winuiFrameWindow(),
+                                        (DLGPROC) switchModelProc, 0 );
+    winuiLog( "dialog: switch model closed, answer %d\n", answer );
+
+    if( answer != IDOK )
+        return 1;               // shown and refused: nothing to apply
+
+    pmModelChosen( gModelChosenIndex );
+    return 1;
+}
+
 /* ------------------------------------------------------------ the kit ----- */
 
 /* Null everywhere this front has not written a dialog: a caller tests the field,
  * so the kit grows one dialog per commit without any application change. */
 static const PmDialogs kPmDialogs =
     {
-    &winAboutDialog,      // about
-    0,                    // theme
-    0,                    // switchModel
-    0,                    // settings
-    0,                    // prompts
-    0,                    // providers
-    0,                    // undo
-    0,                    // sessions
-    0,                    // status
-    0,                    // keysToPage
-    0                     // sessionsMenuChanged
+    &winAboutDialog,        // about
+    0,                      // theme
+    &winSwitchModelDialog,  // switchModel
+    0,                      // settings
+    0,                      // prompts
+    0,                      // providers
+    0,                      // undo
+    0,                      // sessions
+    0,                      // status
+    0,                      // keysToPage
+    0                       // sessionsMenuChanged
     };
 
 void pmDialogsInstall( void )
