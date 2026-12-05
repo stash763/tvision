@@ -34,18 +34,25 @@
    described.  tools/bcc/bcc-run.sh res-probe is the measurement that this front's way
    works end to end.
 
-   Two facts about the front rather than about any one dialog.  This front's text is
-   bytes in CP437 -- the tvision buffer it is handed -- but an A-suffixed call reads
-   bytes through the ANSI page, not the OEM one, and that is measured rather than
-   reasoned: on the Windows 10 target, where GetACP answers 1252 and GetOEMCP answers
-   437, a list row handed to LB_ADDSTRING with the byte 0x80 came back through the
-   accessibility interface as U+20AC, the euro sign CP1252 gives for that byte, where
-   CP437 would have given e-acute.  The driver's own painting is not exposed to it,
-   because it converts CP437 to UTF-16 itself and calls ExtTextOutW; a dialog that is
-   to show the same glyphs as the grid has to make the same conversion and go through
-   the W entry points, which is the thing to do when a dialog's text turns out to
-   carry anything above 0x7f -- and, since model names and prompts come from a config
-   file the user writes, it will turn out.
+   Two facts about the front rather than about any one dialog.  Text is CP437 bytes --
+   what the tvision buffer holds, and what the application's strings are handed to
+   tvision as -- and an A-suffixed call reads bytes through the machine's ANSI page
+   instead.  That is a measurement and not a caution.  On the Windows 10 target, where
+   GetACP answers 1252 and GetOEMCP answers 437, a list row handed to LB_ADDSTRING with
+   the byte 0x80 came back as U+20AC, a euro sign, which is CP1252's reading of that
+   byte; code page 437's reading, which is what this front's painting puts on the
+   screen for the same byte, is U+00C7, a C-cedilla.  So every string in this file goes
+   through winuiTextToWide and a W call, exactly as the painting converts before calling
+   ExtTextOutW.  A dialog that disagrees with the screen in front of it is a bug a user
+   reports as garbled text and a developer chases in the wrong file.
+
+   The second fact is that getting the code point right is as far as this goes: a dialog
+   draws with the desktop's UI font, and that font does not carry the box-drawing range.
+   Text with 0xB0..0xDF in it arrives in a control as U+2591..U+2580 correctly and is
+   drawn as empty boxes -- measured on Wine, where the accented letters in the same
+   string came out right beside them.  A dialog is not the grid, and the port should not
+   promise it is.  (The template's own strings are a related matter: brcc32 stores them
+   wide, so the caption and the static's label in dialogs.rc are ASCII by choice.)
 
    And a modal box runs a message loop of its own, which suspends the application's
    event loop for the duration exactly as a tvision modal dialog does -- with the
@@ -78,6 +85,7 @@
 extern "C" HWND winuiFrameWindow( void );
 extern "C" void winuiLog( const char *fmt, ... );
 extern "C" void winuiTraceFrameMessages( int on );
+extern "C" int  winuiTextToWide( const char *text, WCHAR *wide, int maxWide );
 
 /* ------------------------------------------------------------ about ------- */
 
@@ -85,16 +93,25 @@ extern "C" void winuiTraceFrameMessages( int on );
  * is a dialog, and an About is a message.  MB_ICONINFORMATION buys the icon and
  * the beep the toolkit prescribes, MB_OK the one button that dismisses it; the
  * text is the application's, wrapped by hand for the tvision box, which is a
- * box of the same sort of width and wraps the same way. */
+ * box of the same sort of width and wraps the same way.
+ *
+ * The W entry points, and the driver's conversion in between, because the bytes
+ * pmAboutText() returns are the front's text and an A call would read them with the
+ * machine's ANSI page: on a CP1252 desktop that turns a byte the grid draws as
+ * e-acute into a euro sign, in a box sitting in front of that grid.  The caption goes
+ * through as a wide literal, since it is this file's text rather than the
+ * application's, and it has to keep matching the title the test harness looks for. */
 static int winAboutDialog( void )
 {
+    WCHAR text[ 1024 ];       // the About text is a paragraph; a truncation is logged
     int shown = 0;
 
     if( winuiFrameWindow() != 0 )
         {
+        winuiTextToWide( pmAboutText(), text, 1024 );
         winuiLog( "dialog: about opening\n" );
         winuiTraceFrameMessages( 1 );
-        int answer = MessageBoxA( winuiFrameWindow(), pmAboutText(), "atui - About",
+        int answer = MessageBoxW( winuiFrameWindow(), text, L"atui - About",
                                   MB_ICONINFORMATION | MB_OK );
         winuiTraceFrameMessages( 0 );
         /* The return value is the measurement.  A modal box that was dismissed
@@ -146,12 +163,16 @@ static BOOL CALLBACK switchModelProc( HWND hDlg, UINT msg, WPARAM wParam,
         list = GetDlgItem( hDlg, IDC_MODEL_LIST );
         if( list != 0 )
             {
+            WCHAR row[ 256 ];         // one label at a time, converted the front's
+                                      // way: see winAboutDialog for why the W call
             const int count = pmModelCount();
             int i;
 
             for( i = 0; i < count; ++i )
-                SendMessageA( list, LB_ADDSTRING, 0, (LPARAM) pmModelLabel( i ) );
-
+                {
+                winuiTextToWide( pmModelLabel( i ), row, 256 );
+                SendMessageW( list, LB_ADDSTRING, 0, (LPARAM) row );
+                }
             const int active = pmModelActive();
             if( active >= 0 && active < count )
                 SendMessage( list, LB_SETCURSEL, (WPARAM) active, 0 );
@@ -228,8 +249,17 @@ static int winSwitchModelDialog( void )
         }
 
     winuiLog( "dialog: switch model opening\n" );
-    const int answer = DialogBoxParamA( GetModuleHandle( 0 ),
-                                        MAKEINTRESOURCE( DLG_SWITCH_MODEL ),
+    /* DialogBoxParamW rather than A: no text crosses this call -- the caption and the
+     * static's label come from the template, which stores them wide -- so the choice
+     * is not a conversion but a habit, and the habit this file now keeps.
+     *
+     * MAKEINTRESOURCEW, spelled: these headers default to the A dialect, so plain
+     * MAKEINTRESOURCE hands a `char *` to a `wchar_t *` parameter and the compiler is
+     * right to refuse it.  It is worth refusing: a template id that arrives widened
+     * one way and read the other is a resource the system cannot find, and
+     * FindResource's answer to that is a null handle rather than a question. */
+    const int answer = DialogBoxParamW( GetModuleHandle( 0 ),
+                                        MAKEINTRESOURCEW( DLG_SWITCH_MODEL ),
                                         winuiFrameWindow(),
                                         (DLGPROC) switchModelProc, 0 );
     winuiLog( "dialog: switch model closed, answer %d\n", answer );

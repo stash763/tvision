@@ -231,10 +231,14 @@ static void openLog()
  * has to interleave with the driver's to be read at all: "the box was open when
  * this resize arrived" is a sentence about two files and belongs in one place.
  *
- * Both are extern "C" with a winui prefix, which is how hardwspm.cpp and
+ * All of them are extern "C" with a winui prefix, which is how hardwspm.cpp and
  * pmdlg.cpp say the same thing to each other (pmFrameWindow, and one log file
  * between them); a C++ name would work here, where the two objects are always
- * linked together, and does not buy anything the C name does not. */
+ * linked together, and does not buy anything the C name does not.
+ *
+ * Four at the time of writing: the log, the frame, the message trace below, and
+ * winuiTextToWide, because the code page the front's text is in is one fact and it
+ * should be spoken in one place. */
 extern "C" void winuiLog( const char *fmt, ... )
 {
     va_list ap;
@@ -265,6 +269,64 @@ static int gTraceFrame = 0;
 extern "C" void winuiTraceFrameMessages( int on )
 {
     gTraceFrame = on;
+}
+
+/* A NUL-terminated string of the application's text into wide characters, for the
+ * dialog unit.
+ *
+ * The reason is measured rather than stylistic: an A call reads bytes with the
+ * machine's ANSI page, so a control filled with the application's text shows that
+ * page's glyphs, while the grid the dialog is sitting in front of is painted from the
+ * same bytes as CP437.  On the Windows 10 target -- ANSI 1252, OEM 437 -- a list row
+ * containing byte 0x80 came back as U+20AC, a euro sign, where code page 437 answers
+ * U+00C7, a C-cedilla, which is what the painting above it puts on the screen.
+ * Painting avoids the mismatch by converting itself and calling the W function (see
+ * cellsToWide), and a dialog has to do exactly the same to agree with the screen it
+ * belongs to.
+ *
+ * The code page lives here, in the driver, because "what code page is this text in"
+ * is a question the front answers and not each dialog: 437 is what the tvision buffer
+ * holds, which is what the application's strings are handed to tvision as, so the
+ * dialog and the menu bar are fed from the same source and get the same reading.
+ * Should the application ever carry real UTF-8, that has to be settled where the grid
+ * is fed too, and it will be one conversion rather than two here.
+ *
+ * Truncation is spoken for rather than silent.  CP437 is single-byte, so a byte count
+ * is the width of the string it came from and "did not fit" is a comparison the code
+ * can honestly make. */
+extern "C" int winuiTextToWide( const char *text, WCHAR *wide, int maxWide )
+{
+    static int sWarned = 0;
+    const int len = text != 0 ? (int) strlen( text ) : 0;
+    int n;
+
+    if( maxWide <= 0 )
+        return 0;
+
+    if( len == 0 )
+        {
+        wide[ 0 ] = 0;
+        return 0;
+        }
+
+    n = MultiByteToWideChar( 437, 0, (LPCSTR) text, len, wide, maxWide - 1 );
+    if( n == 0 )
+        {
+        if( sWarned < 3 )
+            {
+            ++sWarned;
+            winuiLog( "text: code page 437 unavailable, error %lu: widening bytes as-is\n",
+                      (unsigned long) GetLastError() );
+            }
+        for( n = 0; n < len && n < maxWide - 1; ++n )
+            wide[ n ] = (WCHAR) (unsigned char) text[ n ];
+        }
+    wide[ n ] = 0;
+
+    if( n < len )
+        winuiLog( "text: %d of %d byte(s) did not fit in %d wide characters, truncated\n",
+                  len - n, len, maxWide );
+    return n;
 }
 
 //
