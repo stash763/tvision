@@ -329,6 +329,78 @@ extern "C" int winuiTextToWide( const char *text, WCHAR *wide, int maxWide )
     return n;
 }
 
+/* Wide characters back into the application's text, the direction a dialog needs
+ * when the user has just typed into one of its fields.
+ *
+ * Reading a field through an A call would hand back the ANSI page's reading of what
+ * the user typed, which is the same mismatch on the way out that winuiTextToWide
+ * prevents on the way in.  What is new in this direction is that the text can contain
+ * a character CP437 has no byte for -- pasted from a document, or typed with a
+ * keyboard the front has no business guessing -- and the grid this text is destined
+ * for could not draw that either.
+ *
+ * So: convert with a question mark standing in for anything that cannot be
+ * represented, and ask the system afterwards whether it had to.  The alternative,
+ * dropping the whole field because one character of it is unrepresentable, turns a
+ * paste into a lost setting; and a name that arrives as `mod?l` at least says where it
+ * came from.
+ *
+ * The asking is the part that was assumed.  A first version treated a zero return as
+ * "something did not map" and logged then -- and on the first run through, an
+ * unrepresentable character arrived, came back as '?', and produced no log line at
+ * all, because `WideCharToMultiByte` substitutes the default character and returns
+ * success.  It fails only with WC_NO_BEST_FIT_CHARS, or on a bad argument.  So the
+ * truth is in the last parameter, not the return value: pass a flag and read it, which
+ * is what the code does now and what the harness's paste test measures (the é case
+ * leaves it clear and the U+4E2D case sets it). */
+extern "C" int winuiWideToText( const WCHAR *wide, char *text, int maxBytes )
+{
+    static int sWarned = 0;
+    const int len = wide != 0 ? (int) wcslen( wide ) : 0;
+    BOOL usedDefault = FALSE;
+    const char question = '?';
+    int n;
+
+    if( maxBytes <= 0 )
+        return 0;
+
+    if( len == 0 )
+        {
+        text[ 0 ] = 0;
+        return 0;
+        }
+
+    n = WideCharToMultiByte( 437, 0, wide, len, text, maxBytes - 1,
+                             &question, &usedDefault );
+    if( n == 0 )
+        {
+        if( sWarned < 3 )
+            {
+            ++sWarned;
+            winuiLog( "text: code page 437 refused the string, error %lu:"
+                      " widening characters as-is\n",
+                      (unsigned long) GetLastError() );
+            }
+        for( n = 0; n < len && n < maxBytes - 1; ++n )
+            text[ n ] = (char) (unsigned short) wide[ n ];
+        }
+    else if( usedDefault )
+        {
+        if( sWarned < 3 )
+            {
+            ++sWarned;
+            winuiLog( "text: some character(s) of %d are not in code page 437:"
+                      " wrote ? for them\n", len );
+            }
+        }
+    text[ n ] = 0;
+
+    if( n < len )
+        winuiLog( "text: %d of %d character(s) did not fit in %d bytes, truncated\n",
+                  len - n, len, maxBytes );
+    return n;
+}
+
 //
 // Colour.
 //

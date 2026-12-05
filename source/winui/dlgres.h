@@ -27,4 +27,23 @@
 #define IDC_THEME_CLASSIC     1422
 #define IDC_THEME_DARK        1423
 
+/* Settings: the whole form, values and ranges from pmSettingsSnapshot().
+   A label has a number too, because RC gives every control one -- and the
+   notes are set at run time from the ranges, which is why they are named. */
+#define DLG_SETTINGS              1430
+#define IDC_SET_PROMPT            1431
+#define IDC_SET_NOTE_PROMPT       1432
+#define IDC_SET_WHEEL             1433
+#define IDC_SET_NOTE_WHEEL        1434
+#define IDC_SET_REQUEST           1435
+#define IDC_SET_NOTE_REQUEST      1436
+#define IDC_SET_MODE_ASK          1437
+#define IDC_SET_MODE_EXACT        1438
+#define IDC_SET_MODE_AGENT        1439
+#define IDC_SET_JUDGE_MODEL       1440
+#define IDC_SET_JUDGE_SEC         1441
+#define IDC_SET_NOTE_JUDGE        1442
+#define IDC_SET_CMD_TIMEOUT       1443
+#define IDC_SET_NOTE_CMD          1444
+
 #endif  /* ATUI_WINUI_DLGRES_H */

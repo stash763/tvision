@@ -48,3 +48,58 @@ BEGIN
     DEFPUSHBUTTON "OK", IDOK,    34, 61, 60, 16,    WS_GROUP
     PUSHBUTTON "Cancel", IDCANCEL, 96, 61, 60, 16
 END
+
+/* Settings: the whole form -- three numeric fields with their ranges beside them,
+   three permission radios, and the judging model the agent uses.  Same content as
+   tools/os2/atuipm.rc's 903; the same fields are hidden when the application has no
+   agent, since a field that cannot mean anything should not be shown meaning
+   something.
+   No ES_NUMBER on the numeric fields, deliberately: the tvision editor and the PM
+   dialog both treat "no digit in the field" as "leave that setting alone", and a
+   control that refuses the keystroke would be a third opinion on what an empty box
+   means.  dialogs.cpp reads them with the same rule. */
+DLG_SETTINGS DIALOG DISCARDABLE 0, 0, 268, 166
+STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "atui - Settings"
+FONT 8, "MS Sans Serif"
+BEGIN
+    LTEXT   "Prompt height, max lines:", -1,       7, 10, 100, 9
+    EDITTEXT IDC_SET_PROMPT,                      110,  8,  34, 12,
+                                                   ES_AUTOHSCROLL | WS_GROUP
+    LTEXT   "", IDC_SET_NOTE_PROMPT,              150, 10, 112, 9
+
+    LTEXT   "Mouse wheel, lines/notch:", -1,        7, 24, 100, 9
+    EDITTEXT IDC_SET_WHEEL,                       110, 22,  34, 12,
+                                                   ES_AUTOHSCROLL
+    LTEXT   "", IDC_SET_NOTE_WHEEL,               150, 24, 112, 9
+
+    LTEXT   "Request timeout, minutes:", -1,       7, 38, 100, 9
+    EDITTEXT IDC_SET_REQUEST,                     110, 36,  34, 12,
+                                                   ES_AUTOHSCROLL
+    LTEXT   "", IDC_SET_NOTE_REQUEST,             150, 38, 112, 9
+
+    LTEXT   "Before running something:", -1,      7, 56, 200, 9
+    AUTORADIOBUTTON "Always ask before a tool runs (ask_all)",
+                IDC_SET_MODE_ASK,                14, 68, 220, 9,
+                                                   WS_GROUP | WS_TABSTOP
+    AUTORADIOBUTTON "In-project work is fine, ask outside (exact)",
+                IDC_SET_MODE_EXACT,              14, 80, 220, 9
+    AUTORADIOBUTTON "A model judges what the facts cannot settle (agent)",
+                IDC_SET_MODE_AGENT,              14, 92, 220, 9
+
+    LTEXT   "Judging model:", -1,                  7, 108, 100, 9
+    EDITTEXT IDC_SET_JUDGE_MODEL,                 110, 106, 120, 12,
+                                                   ES_AUTOHSCROLL
+    LTEXT   "Judging seconds:", -1,                7, 122, 100, 9
+    EDITTEXT IDC_SET_JUDGE_SEC,                   110, 120,  34, 12,
+                                                   ES_AUTOHSCROLL
+    LTEXT   "", IDC_SET_NOTE_JUDGE,               150, 122, 112, 9
+
+    LTEXT   "Command timeout, sec:", -1,           7, 136, 100, 9
+    EDITTEXT IDC_SET_CMD_TIMEOUT,                 110, 134,  34, 12,
+                                                   ES_AUTOHSCROLL
+    LTEXT   "", IDC_SET_NOTE_CMD,                 150, 136, 112, 9
+
+    DEFPUSHBUTTON "OK", IDOK,                      70, 150, 60, 16, WS_GROUP
+    PUSHBUTTON "Cancel", IDCANCEL,                132, 150, 60, 16
+END

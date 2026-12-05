@@ -76,6 +76,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>     // atol, for a settings field whose text may hold no digits
 
 #include "tui/pmdialogs.h"
 #include "dlgres.h"         // the control numbers dialogs.rc builds the template with
@@ -86,6 +87,7 @@ extern "C" HWND winuiFrameWindow( void );
 extern "C" void winuiLog( const char *fmt, ... );
 extern "C" void winuiTraceFrameMessages( int on );
 extern "C" int  winuiTextToWide( const char *text, WCHAR *wide, int maxWide );
+extern "C" int  winuiWideToText( const WCHAR *wide, char *text, int maxBytes );
 
 /* ------------------------------------------------------------ about ------- */
 
@@ -379,6 +381,211 @@ static int winSwitchModelDialog( void )
     return gDlgShown;
 }
 
+/* ----------------------------------------------------------- settings ----- */
+
+/* The whole settings form: three numeric fields with their ranges written beside
+ * them, the permission either-or-three, and the judging model the agent uses.
+ * Everything on it belongs to the application -- pmSettingsSnapshot() fills the
+ * box, pmSettingsApply() is the tvision OK path with its clamps -- and what this
+ * unit adds is the arithmetic of "unchanged", which is the part a form has and a
+ * list box does not.
+ *
+ * Two directions of text, which is new for this front.  The judging model field is
+ * the application's text coming *out* of a control after the user edited it, so the
+ * conversion runs the other way (winuiWideToText) and can fail in a way the inbound
+ * one cannot: a control will hold a character code page 437 has no byte for.  What
+ * happens then is measured rather than assumed, and logged either way.
+ *
+ * "Unchanged" is the tvision editor's rule, kept as pmdlg.cpp keeps it: a numeric
+ * field with no digit in it at all leaves that setting where it was, and counting
+ * starts at the first digit.  It is a strange rule in a native box, and it is the
+ * rule the same dialog has on OS/2 and in the tvision build, which is the reason the
+ * front's own dialogs keep it: three dialogs with three ideas of what an empty field
+ * means is three ways for the user's OK button to lie. */
+static PmSettings gSet;         // what the box opened on: the "unchanged" answers
+
+static void setFieldText( HWND dlg, int id, const char *text )
+{
+    WCHAR wide[ 160 ];
+
+    winuiTextToWide( text, wide, (int) ( sizeof( wide ) / sizeof( wide[ 0 ] ) ) );
+    SetDlgItemTextW( dlg, id, wide );
+}
+
+static void getFieldText( HWND dlg, int id, char *out, int maxBytes )
+{
+    WCHAR wide[ 160 ];
+
+    GetDlgItemTextW( dlg, id, wide, (int) ( sizeof( wide ) / sizeof( wide[ 0 ] ) ) );
+    winuiWideToText( wide, out, maxBytes );
+}
+
+static long fieldLong( HWND dlg, int id, long keep )
+{
+    char text[ 32 ];
+    int i = 0;
+
+    getFieldText( dlg, id, text, sizeof( text ) );
+    while( text[ i ] != '\0' && ( text[ i ] < '0' || text[ i ] > '9' ) )
+        ++i;
+    if( text[ i ] == '\0' )
+        return keep;
+    return atol( text + i );
+}
+
+static void hideControl( HWND dlg, int id )
+{
+    const HWND ctl = GetDlgItem( dlg, id );
+
+    if( ctl != 0 )
+        ShowWindow( ctl, SW_HIDE );
+}
+
+static BOOL CALLBACK settingsProc( HWND hDlg, UINT msg, WPARAM wParam,
+                                   LPARAM lParam )
+{
+    (void) lParam;
+
+    switch( msg )
+        {
+    case WM_INITDIALOG:
+        {
+        char text[ 64 ];
+
+        pmSettingsSnapshot( &gSet );
+
+        sprintf( text, "%d", gSet.promptLines );
+        setFieldText( hDlg, IDC_SET_PROMPT, text );
+        sprintf( text, "%d to %d", gSet.promptMin, gSet.promptMax );
+        setFieldText( hDlg, IDC_SET_NOTE_PROMPT, text );
+
+        sprintf( text, "%d", gSet.wheelLines );
+        setFieldText( hDlg, IDC_SET_WHEEL, text );
+        sprintf( text, "%d to %d", gSet.wheelMin, gSet.wheelMax );
+        setFieldText( hDlg, IDC_SET_NOTE_WHEEL, text );
+
+        sprintf( text, "%d", gSet.requestMinutes );
+        setFieldText( hDlg, IDC_SET_REQUEST, text );
+        sprintf( text, "%d to %d", gSet.requestMin, gSet.requestMax );
+        setFieldText( hDlg, IDC_SET_NOTE_REQUEST, text );
+
+        /* The model name is the one field the user can type arbitrary text into,
+         * and the struct's own size is the limit that matters: it is what
+         * pmSettingsApply() is going to copy into.  EM_LIMITTEXT caps the control at
+         * the same length so the box cannot hold more than the seam can carry. */
+        setFieldText( hDlg, IDC_SET_JUDGE_MODEL, gSet.judgeModel );
+        SendDlgItemMessage( hDlg, IDC_SET_JUDGE_MODEL, EM_LIMITTEXT,
+                            (WPARAM) ( sizeof( gSet.judgeModel ) - 1 ), 0 );
+
+        sprintf( text, "%d", gSet.judgeSeconds );
+        setFieldText( hDlg, IDC_SET_JUDGE_SEC, text );
+        sprintf( text, "%d to %d", gSet.judgeMin, gSet.judgeMax );
+        setFieldText( hDlg, IDC_SET_NOTE_JUDGE, text );
+
+        sprintf( text, "%ld", gSet.commandTimeout );
+        setFieldText( hDlg, IDC_SET_CMD_TIMEOUT, text );
+        sprintf( text, "%ld to %ld, 0 = none", gSet.commandMin, gSet.commandMax );
+        setFieldText( hDlg, IDC_SET_NOTE_CMD, text );
+
+        CheckRadioButton( hDlg, IDC_SET_MODE_ASK, IDC_SET_MODE_AGENT,
+                          gSet.permissionMode == 0 ? IDC_SET_MODE_ASK
+                        : gSet.permissionMode == 1 ? IDC_SET_MODE_EXACT
+                                                   : IDC_SET_MODE_AGENT );
+
+        /* A build with no agent shows none of the agent's fields, and OK then changes
+         * none of them: absent fields and unparseable fields both mean "unchanged",
+         * which is the promise the tvision dialog makes and this one keeps. */
+        if( !gSet.agentAvailable )
+            {
+            hideControl( hDlg, IDC_SET_MODE_AGENT );
+            hideControl( hDlg, IDC_SET_JUDGE_MODEL );
+            hideControl( hDlg, IDC_SET_JUDGE_SEC );
+            hideControl( hDlg, IDC_SET_NOTE_JUDGE );
+            }
+
+        gDlgShown = 1;
+        winuiLog( "dialog: settings, %d field(s) shown, mode %d, agent %d\n",
+                  gSet.agentAvailable ? 11 : 7, gSet.permissionMode,
+                  gSet.agentAvailable );
+        return TRUE;
+        }
+
+    case WM_COMMAND:
+        switch( LOWORD( wParam ) )
+            {
+        case IDOK:
+            {
+            PmSettings s = gSet;
+
+            s.promptLines = (int) fieldLong( hDlg, IDC_SET_PROMPT,
+                                             gSet.promptLines );
+            s.wheelLines = (int) fieldLong( hDlg, IDC_SET_WHEEL,
+                                            gSet.wheelLines );
+            s.requestMinutes = (int) fieldLong( hDlg, IDC_SET_REQUEST,
+                                                gSet.requestMinutes );
+            s.judgeSeconds = (int) fieldLong( hDlg, IDC_SET_JUDGE_SEC,
+                                              gSet.judgeSeconds );
+            s.commandTimeout = fieldLong( hDlg, IDC_SET_CMD_TIMEOUT,
+                                          gSet.commandTimeout );
+            getFieldText( hDlg, IDC_SET_JUDGE_MODEL, s.judgeModel,
+                          sizeof( s.judgeModel ) );
+
+            /* Which radio the group holds; none of them -- the hidden agent radio of
+             * a no-agent build, say -- keeps the mode the box opened on. */
+            if( SendDlgItemMessage( hDlg, IDC_SET_MODE_ASK, BM_GETCHECK, 0, 0 )
+                    == BST_CHECKED )
+                s.permissionMode = 0;
+            else if( SendDlgItemMessage( hDlg, IDC_SET_MODE_EXACT, BM_GETCHECK,
+                                         0, 0 ) == BST_CHECKED )
+                s.permissionMode = 1;
+            else if( SendDlgItemMessage( hDlg, IDC_SET_MODE_AGENT, BM_GETCHECK,
+                                         0, 0 ) == BST_CHECKED )
+                s.permissionMode = 2;
+
+            winuiLog( "dialog: settings applied: prompt %d, wheel %d, request %d,"
+                      " mode %d, judge %d s [%s], cmd %ld\n",
+                      s.promptLines, s.wheelLines, s.requestMinutes,
+                      s.permissionMode, s.judgeSeconds, s.judgeModel,
+                      (long) s.commandTimeout );
+            pmSettingsApply( &s );
+            EndDialog( hDlg, IDOK );
+            return TRUE;
+            }
+
+        case IDCANCEL:
+            EndDialog( hDlg, IDCANCEL );
+            return TRUE;
+            }
+        return FALSE;
+
+    case WM_CLOSE:
+        EndDialog( hDlg, IDCANCEL );
+        return TRUE;
+        }
+    return FALSE;
+}
+
+static int winSettingsDialog( void )
+{
+    if( winuiFrameWindow() == 0 )
+        {
+        winuiLog( "dialog: settings refused, no frame\n" );
+        return 0;
+        }
+
+    gDlgShown = 0;
+    winuiLog( "dialog: settings opening\n" );
+    const int answer = DialogBoxParamW( GetModuleHandle( 0 ),
+                                        MAKEINTRESOURCEW( DLG_SETTINGS ),
+                                        winuiFrameWindow(),
+                                        (DLGPROC) settingsProc, 0 );
+    winuiLog( "dialog: settings closed, answer %d\n", answer );
+
+    /* Refusing changes nothing: pmSettingsApply() is the only writer and it is
+     * reached from OK and nowhere else. */
+    return gDlgShown;
+}
+
 /* ------------------------------------------------------------ the kit ----- */
 
 /* Null everywhere this front has not written a dialog: a caller tests the field,
@@ -388,7 +595,7 @@ static const PmDialogs kPmDialogs =
     &winAboutDialog,        // about
     &winThemeDialog,        // theme
     &winSwitchModelDialog,  // switchModel
-    0,                      // settings
+    &winSettingsDialog,     // settings
     0,                      // prompts
     0,                      // providers
     0,                      // undo
