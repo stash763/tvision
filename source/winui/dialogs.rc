@@ -18,6 +18,13 @@
 #include <windows.h>
 #include "dlgres.h"
 
+/* Switch model: the provider list the application supplies.
+   WS_TABSTOP on the list box is spelled out because the resource compiler does not
+   add it here, which is a measurement rather than a suspicion: the survey the harness
+   runs over a dialog's controls found this list, and only the two buttons, in the tab
+   order -- so a keyboard user could reach OK with nothing selected and be told no,
+   forever, and no test that only ever clicked anything could see it.  The undo list
+   spells it too, for the same reason and no longer by accident. */
 DLG_SWITCH_MODEL DIALOG DISCARDABLE 0, 0, 240, 180
 STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "atui - Switch model"
@@ -26,7 +33,7 @@ BEGIN
     LTEXT   "Pick the model to use for the next request:",
                     IDC_MODEL_HINT, 7, 7, 226, 10
     LISTBOX IDC_MODEL_LIST, 7, 21, 226, 140,
-                            LBS_NOTIFY | WS_BORDER | WS_VSCROLL
+                            LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP
     DEFPUSHBUTTON "OK", IDOK, 60, 167, 60, 16
     PUSHBUTTON "Cancel", IDCANCEL, 120, 167, 60, 16
 END
