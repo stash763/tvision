@@ -103,3 +103,30 @@ BEGIN
     DEFPUSHBUTTON "OK", IDOK,                      70, 150, 60, 16, WS_GROUP
     PUSHBUTTON "Cancel", IDCANCEL,                132, 150, 60, 16
 END
+
+/* Undo: the journal list with its two verbs -- the same five parts as
+   tools/os2/atuipm.rc's 905 (header, list, Restore, Discard, status) and the
+   same order as the tvision dialog's.
+   No LBS_SORT, and that matters here rather than being a style to forget: the
+   rows arrive in the application's order -- interrupted writes first, then
+   newest first -- and each row's entry is named by the number it opens with.
+   Sorting the display would put "10." above "2." and the box would then be
+   showing one file and meaning another on any journal past nine entries.
+   Both scroll bars are asked for and the horizontal extent is set from the rows
+   at run time, because a row is a path plus a clock and paths are longer than
+   a dialog.  Cancel is the default button, as it is in the tvision dialog:
+   Enter must not be the key that overwrites a file. */
+DLG_UNDO DIALOG DISCARDABLE 0, 0, 268, 154
+STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "atui - Undo a file change"
+FONT 8, "MS Sans Serif"
+BEGIN
+    LTEXT   "", IDC_UNDO_HEADER,   7,  7, 254, 18
+    LISTBOX IDC_UNDO_LIST,         7, 29, 254, 84,
+                LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP
+    LTEXT   "Restore puts a saved copy back; Discard throws it away.",
+                IDC_UNDO_STATUS,   7, 116, 254, 18
+    PUSHBUTTON "&Restore", IDC_UNDO_RESTORE,       7, 137, 60, 16
+    PUSHBUTTON "&Discard", IDC_UNDO_DISCARD,      70, 137, 60, 16
+    DEFPUSHBUTTON "Cancel", IDCANCEL,            201, 137, 60, 16
+END

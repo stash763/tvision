@@ -404,7 +404,7 @@ static int winSwitchModelDialog( void )
  * means is three ways for the user's OK button to lie. */
 static PmSettings gSet;         // what the box opened on: the "unchanged" answers
 
-static void setFieldText( HWND dlg, int id, const char *text )
+static void setControlText( HWND dlg, int id, const char *text )
 {
     WCHAR wide[ 160 ];
 
@@ -412,7 +412,7 @@ static void setFieldText( HWND dlg, int id, const char *text )
     SetDlgItemTextW( dlg, id, wide );
 }
 
-static void getFieldText( HWND dlg, int id, char *out, int maxBytes )
+static void getControlText( HWND dlg, int id, char *out, int maxBytes )
 {
     WCHAR wide[ 160 ];
 
@@ -425,7 +425,7 @@ static long fieldLong( HWND dlg, int id, long keep )
     char text[ 32 ];
     int i = 0;
 
-    getFieldText( dlg, id, text, sizeof( text ) );
+    getControlText( dlg, id, text, sizeof( text ) );
     while( text[ i ] != '\0' && ( text[ i ] < '0' || text[ i ] > '9' ) )
         ++i;
     if( text[ i ] == '\0' )
@@ -455,37 +455,37 @@ static BOOL CALLBACK settingsProc( HWND hDlg, UINT msg, WPARAM wParam,
         pmSettingsSnapshot( &gSet );
 
         sprintf( text, "%d", gSet.promptLines );
-        setFieldText( hDlg, IDC_SET_PROMPT, text );
+        setControlText( hDlg, IDC_SET_PROMPT, text );
         sprintf( text, "%d to %d", gSet.promptMin, gSet.promptMax );
-        setFieldText( hDlg, IDC_SET_NOTE_PROMPT, text );
+        setControlText( hDlg, IDC_SET_NOTE_PROMPT, text );
 
         sprintf( text, "%d", gSet.wheelLines );
-        setFieldText( hDlg, IDC_SET_WHEEL, text );
+        setControlText( hDlg, IDC_SET_WHEEL, text );
         sprintf( text, "%d to %d", gSet.wheelMin, gSet.wheelMax );
-        setFieldText( hDlg, IDC_SET_NOTE_WHEEL, text );
+        setControlText( hDlg, IDC_SET_NOTE_WHEEL, text );
 
         sprintf( text, "%d", gSet.requestMinutes );
-        setFieldText( hDlg, IDC_SET_REQUEST, text );
+        setControlText( hDlg, IDC_SET_REQUEST, text );
         sprintf( text, "%d to %d", gSet.requestMin, gSet.requestMax );
-        setFieldText( hDlg, IDC_SET_NOTE_REQUEST, text );
+        setControlText( hDlg, IDC_SET_NOTE_REQUEST, text );
 
         /* The model name is the one field the user can type arbitrary text into,
          * and the struct's own size is the limit that matters: it is what
          * pmSettingsApply() is going to copy into.  EM_LIMITTEXT caps the control at
          * the same length so the box cannot hold more than the seam can carry. */
-        setFieldText( hDlg, IDC_SET_JUDGE_MODEL, gSet.judgeModel );
+        setControlText( hDlg, IDC_SET_JUDGE_MODEL, gSet.judgeModel );
         SendDlgItemMessage( hDlg, IDC_SET_JUDGE_MODEL, EM_LIMITTEXT,
                             (WPARAM) ( sizeof( gSet.judgeModel ) - 1 ), 0 );
 
         sprintf( text, "%d", gSet.judgeSeconds );
-        setFieldText( hDlg, IDC_SET_JUDGE_SEC, text );
+        setControlText( hDlg, IDC_SET_JUDGE_SEC, text );
         sprintf( text, "%d to %d", gSet.judgeMin, gSet.judgeMax );
-        setFieldText( hDlg, IDC_SET_NOTE_JUDGE, text );
+        setControlText( hDlg, IDC_SET_NOTE_JUDGE, text );
 
         sprintf( text, "%ld", gSet.commandTimeout );
-        setFieldText( hDlg, IDC_SET_CMD_TIMEOUT, text );
+        setControlText( hDlg, IDC_SET_CMD_TIMEOUT, text );
         sprintf( text, "%ld to %ld, 0 = none", gSet.commandMin, gSet.commandMax );
-        setFieldText( hDlg, IDC_SET_NOTE_CMD, text );
+        setControlText( hDlg, IDC_SET_NOTE_CMD, text );
 
         CheckRadioButton( hDlg, IDC_SET_MODE_ASK, IDC_SET_MODE_AGENT,
                           gSet.permissionMode == 0 ? IDC_SET_MODE_ASK
@@ -527,7 +527,7 @@ static BOOL CALLBACK settingsProc( HWND hDlg, UINT msg, WPARAM wParam,
                                               gSet.judgeSeconds );
             s.commandTimeout = fieldLong( hDlg, IDC_SET_CMD_TIMEOUT,
                                           gSet.commandTimeout );
-            getFieldText( hDlg, IDC_SET_JUDGE_MODEL, s.judgeModel,
+            getControlText( hDlg, IDC_SET_JUDGE_MODEL, s.judgeModel,
                           sizeof( s.judgeModel ) );
 
             /* Which radio the group holds; none of them -- the hidden agent radio of
@@ -586,6 +586,280 @@ static int winSettingsDialog( void )
     return gDlgShown;
 }
 
+/* --------------------------------------------------------------- undo ----- */
+
+/* The journal list -- ordinal, path, clock -- with the two things you can do to an
+ * entry: put the saved copy back, or throw it away.  Header, rows, status line and
+ * both verbs come from the application (pmdialogs.h), including the permission
+ * policy: pmUndoNeedsConfirm() is the same question restoreEntry_ asks through
+ * tools::decide(), and pmUndoQuestion() is the text askYesNo_ showed.  What this
+ * unit adds is a place to see the list and a way to answer.
+ *
+ * A row's entry is named by the number the row's text opens with, exactly as the
+ * tvision dialog and pmdlg.cpp do it.  The display index would answer as well here,
+ * because the template does not sort and rows are inserted in the application's
+ * order -- but it would answer as well *until* something sorted them, and the
+ * failure is silent: the box shows one file's name and restores another.  Reading
+ * the ordinal is what the row says, so it is what is used.
+ *
+ * Both actions refill the list afterwards, as the other two fronts do, which
+ * drops the selection: the rows are rebuilt from the journal and the old selection
+ * is a position in a list that no longer exists.  What none of the three fronts
+ * can see is an entry appearing in the journal between opening the box and
+ * clicking, which moves every ordinal after it; tvision notices only when the
+ * number falls outside the list, and this front matches that rather than inventing
+ * a fourth opinion. */
+static HWND undoList( HWND dlg )
+{
+    return GetDlgItem( dlg, IDC_UNDO_LIST );
+}
+
+static void undoRowText( HWND list, int row, char *out, int maxBytes )
+{
+    WCHAR wide[ 256 ];
+
+    if( SendMessageW( list, LB_GETTEXT, (WPARAM) row, (LPARAM) wide ) != LB_ERR )
+        winuiWideToText( wide, out, maxBytes );
+    else
+        out[ 0 ] = '\0';
+}
+
+/* Rebuilds the rows and the header line from the application. */
+static void undoFill( HWND dlg )
+{
+    const HWND list = undoList( dlg );
+    const int count = pmUndoCount();       // this is what rebuilds the app's snapshot
+    WCHAR row[ 256 ];
+    HDC dc;
+    HFONT font, previous;
+    int i, widest;
+
+    if( list == 0 )
+        return;
+
+    SendMessage( list, LB_RESETCONTENT, 0, 0 );
+    for( i = 0; i < count; ++i )
+        {
+        winuiTextToWide( pmUndoLabel( i ), row, (int) ( sizeof( row ) / sizeof( row[ 0 ] ) ) );
+        SendMessageW( list, LB_ADDSTRING, 0, (LPARAM) row );
+        }
+
+    /* A row is a path and a clock, and a path is longer than a dialog.  The
+     * horizontal scroll bar is only honest if its size is the text's size, so the
+     * widest row is measured in the list's own font and handed to the control.
+     * GetDC rather than BeginPaint: this runs at init and after an action, not in
+     * response to WM_PAINT. */
+    widest = 0;
+    dc = GetDC( list );
+    font = (HFONT) SendMessage( list, WM_GETFONT, 0, 0 );
+    previous = font != 0 ? (HFONT) SelectObject( dc, font ) : 0;
+    for( i = 0; i < count; ++i )
+        {
+        if( SendMessageW( list, LB_GETTEXT, (WPARAM) i, (LPARAM) row ) != LB_ERR )
+            {
+            SIZE extent;
+
+            if( GetTextExtentPoint32W( dc, row,
+                                       (int) wcslen( row ), &extent )
+                && extent.cx > widest )
+                widest = extent.cx;
+            }
+        }
+    if( previous != 0 )
+        SelectObject( dc, previous );
+    ReleaseDC( list, dc );
+    SendMessage( list, LB_SETHORIZONTALEXTENT, (WPARAM) ( widest + 8 ), 0 );
+
+    setControlText( dlg, IDC_UNDO_HEADER, pmUndoHeader() );
+    {
+    /* The two numbers the horizontal scroll bar's honest size is made of: how wide
+     * the widest row is and how wide the control gets to show it.  Logged together
+     * because either alone means nothing -- 430 px of text is a bug or a non-event
+     * depending on the client width, and the client width is not something to infer
+     * from the template's dialog units. */
+    RECT work;
+
+    GetClientRect( list, &work );
+    winuiLog( "dialog: undo filled, %d row(s), widest %d px in %d px of list,"
+              " header %d char(s)\n",
+              count, widest, (int) ( work.right - work.left ),
+              (int) strlen( pmUndoHeader() ) );
+    }
+}
+
+/* Which entry the selected row means, by the number its label opens with.  -1 for
+ * nothing selected or a row that does not start with a number, -2 for a number the
+ * journal no longer holds -- the two cases the tvision dialog words differently
+ * ("Pick a row first." against "That row is out of date"), which is worth keeping
+ * apart here too even though pmdlg.cpp folds them together. */
+static int undoWhich( HWND dlg )
+{
+    const HWND list = undoList( dlg );
+    const int sel = (int) SendMessage( list, LB_GETCURSEL, 0, 0 );
+    const int count = pmUndoCount();
+    char row[ 200 ];
+    int i = 0, which;
+
+    if( sel == LB_ERR || sel < 0 )
+        return -1;
+    undoRowText( list, sel, row, (int) sizeof( row ) );
+    while( row[ i ] != '\0' && row[ i ] >= '0' && row[ i ] <= '9' )
+        ++i;
+    if( i == 0 )
+        return -1;
+    row[ i ] = '\0';
+    which = (int) atol( row ) - 1;
+    if( which < 0 || which >= count )
+        return -2;
+    winuiLog( "dialog: undo row %d says ordinal %d\n", sel, which + 1 );
+    return which;
+}
+
+/* A yes/no question above the dialog, with No the default -- the same default the
+ * tvision answer buttons had and the same one pmdlg.cpp passes to WinMessageBox.
+ *
+ * Owned by the dialog rather than by the frame, because it is the dialog's question
+ * and it is the dialog it must sit on.  What that costs is the thing to measure: a
+ * message box disables its owner, and this dialog is itself already disabled by
+ * being a child of the disabled frame, so a naive enable-on-exit could leave the
+ * application's window clickable underneath a modal loop.  IsWindowEnabled at the
+ * three points -- before, above the box, after -- is in the harness for that. */
+static int askYesNo( HWND owner, const WCHAR *caption, const char *body )
+{
+    WCHAR text[ 1024 ];
+
+    winuiTextToWide( body, text, (int) ( sizeof( text ) / sizeof( text[ 0 ] ) ) );
+    const int answer = MessageBoxW( owner, text, caption, MB_YESNO | MB_DEFBUTTON2 );
+
+    winuiLog( "dialog: undo question answered %d\n", answer );
+    return answer == IDYES;
+}
+
+static void undoAction( HWND dlg, int discardIt )
+{
+    char message[ 512 ];
+    const int which = undoWhich( dlg );
+
+    if( which == -2 )
+        {
+        winuiLog( "dialog: undo chosen row is out of date, list refilled\n" );
+        setControlText( dlg, IDC_UNDO_STATUS,
+                        "That row is out of date; the list has been refreshed." );
+        undoFill( dlg );
+        return;
+        }
+    if( which < 0 )
+        {
+        /* Stay in the dialog and say why, as the other two fronts do.  A verb that
+         * did nothing to no file and closed is indistinguishable from one that
+         * worked. */
+        winuiLog( "dialog: undo %s with no row chosen\n",
+                  discardIt ? "discard" : "restore" );
+        setControlText( dlg, IDC_UNDO_STATUS, "Pick a row first." );
+        return;
+        }
+
+    if( discardIt )
+        {
+        /* Discarding is the one action here that cannot be undone: the saved copy is
+         * the only thing holding what the file used to contain.  So it asks always,
+         * with the same words, in every front. */
+        char question[ 1024 ];
+
+        sprintf( question,
+                 "Throw away the saved copy of\n\n  %s\n\nfrom %s? Nothing else "
+                 "holds what was in that file before atui changed it.",
+                 pmUndoTarget( which ), pmUndoStamp( which ) );
+        if( !askYesNo( dlg, L"atui - Discard saved copy", question ) )
+            {
+            undoFill( dlg );
+            return;
+            }
+        pmUndoDiscard( which, message, (int) sizeof( message ) );
+        }
+    else
+        {
+        /* Restoring asks only when the application's own rules would not let it
+         * write the file without a person -- which is the same test the tvision
+         * path applies, so a policy that protects .env protects it from this box
+         * too. */
+        if( pmUndoNeedsConfirm( which ) )
+            {
+            char question[ 1024 ];
+
+            pmUndoQuestion( which, question, (int) sizeof( question ) );
+            if( !askYesNo( dlg, L"atui - Restore file", question ) )
+                {
+                winuiLog( "dialog: restore %d declined by the person\n", which );
+                setControlText( dlg, IDC_UNDO_STATUS, "Not restored: you said no" );
+                undoFill( dlg );
+                return;
+                }
+            }
+        pmUndoRestore( which, message, (int) sizeof( message ) );
+        }
+
+    setControlText( dlg, IDC_UNDO_STATUS, message );
+    undoFill( dlg );
+}
+
+static BOOL CALLBACK undoProc( HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam )
+{
+    (void) lParam;
+
+    switch( msg )
+        {
+    case WM_INITDIALOG:
+        undoFill( hDlg );
+        gDlgShown = 1;      // on the screen: the wrapper answers this, not EndDialog
+        return TRUE;
+
+    case WM_COMMAND:
+        switch( LOWORD( wParam ) )
+            {
+        case IDC_UNDO_RESTORE:
+            undoAction( hDlg, 0 );
+            return TRUE;
+
+        case IDC_UNDO_DISCARD:
+            undoAction( hDlg, 1 );
+            return TRUE;
+
+        case IDCANCEL:
+            winuiLog( "dialog: undo closing\n" );
+            EndDialog( hDlg, IDCANCEL );
+            return TRUE;
+            }
+        return FALSE;
+
+    case WM_CLOSE:
+        EndDialog( hDlg, IDCANCEL );
+        return TRUE;
+        }
+    return FALSE;
+}
+
+static int winUndoDialog( void )
+{
+    if( winuiFrameWindow() == 0 )
+        {
+        winuiLog( "dialog: undo refused, no frame\n" );
+        return 0;
+        }
+
+    gDlgShown = 0;
+    winuiLog( "dialog: undo opening\n" );
+    const int answer = DialogBoxParamW( GetModuleHandle( 0 ),
+                                        MAKEINTRESOURCEW( DLG_UNDO ),
+                                        winuiFrameWindow(),
+                                        (DLGPROC) undoProc, 0 );
+    winuiLog( "dialog: undo closed, answer %d\n", answer );
+
+    /* Nothing here restores or discards: both verbs are the application's and are
+     * reached from their buttons only. */
+    return gDlgShown;
+}
+
 /* ------------------------------------------------------------ the kit ----- */
 
 /* Null everywhere this front has not written a dialog: a caller tests the field,
@@ -598,7 +872,7 @@ static const PmDialogs kPmDialogs =
     &winSettingsDialog,     // settings
     0,                      // prompts
     0,                      // providers
-    0,                      // undo
+    &winUndoDialog,         // undo
     0,                      // sessions
     0,                      // status
     0,                      // keysToPage

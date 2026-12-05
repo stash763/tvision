@@ -46,4 +46,14 @@
 #define IDC_SET_CMD_TIMEOUT       1443
 #define IDC_SET_NOTE_CMD          1444
 
+/* Undo: the journal list and its two verbs.  The header and status lines are
+   set at run time from the application, so they need numbers; the labels that
+   never change do not. */
+#define DLG_UNDO                  1450
+#define IDC_UNDO_HEADER           1451
+#define IDC_UNDO_LIST             1452
+#define IDC_UNDO_RESTORE          1453
+#define IDC_UNDO_DISCARD          1454
+#define IDC_UNDO_STATUS           1455
+
 #endif  /* ATUI_WINUI_DLGRES_H */
