@@ -137,3 +137,45 @@ BEGIN
     PUSHBUTTON "&Discard", IDC_UNDO_DISCARD,      70, 137, 60, 16
     DEFPUSHBUTTON "Cancel", IDCANCEL,            201, 137, 60, 16
 END
+
+/* Prompts: the instruction file's parts that a person can see and one that they
+   can change.  Same content as tools/os2/atuipm.rc's 906, and the same division of
+   ownership: the file owns the instruction lines and this box only reads them, so
+   the preview rows, the path and the count are written at run time from whatever
+   the file holds at that moment -- which is what makes Reload more than a repaint.
+   The checkbox is the one thing OK applies.  No edit field: a box that could type
+   instructions here would be a second owner of a file whose real editor may be
+   sitting on it, and that race is the reason this dialog is shaped like this.
+
+   The three preview rows and the path row carry an ellipsis style, and that is a
+   measurement rather than a flourish.  The application hands over a line fitted to
+   119 columns and marks its own cut with a tilde at the end; in this dialog's font
+   119 characters measure 576 pixels and the row is 377 wide, so the tail of every
+   long line is clipped -- including the mark that says it was clipped.  A plain
+   static wraps and loses the second line silently, which is the one thing a preview
+   must not do: show half a sentence and look like the whole of it.  SS_ENDELLIPSIS
+   makes the control say what it did, and SS_PATHELLIPSIS does the same for a path
+   while keeping the file name, which is the part a person is reading -- one L, as
+   every Windows header has spelled it whatever the documentation says.  Both have
+   been in the static control since Windows 95, so neither is newer than this port's
+   era floor. */
+DLG_PROMPTS DIALOG DISCARDABLE 0, 0, 268, 140
+STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "atui - Prompts"
+FONT 8, "MS Sans Serif"
+BEGIN
+    LTEXT   "The system message the model reads before every answer:",
+                -1,               7,  7, 254, 9
+    AUTOCHECKBOX "&Include the host brief (what this machine is)",
+                IDC_PROMPT_BRIEF, 10, 20, 240, 10, WS_TABSTOP
+    LTEXT   "", IDC_PROMPT_PATH,  7, 34, 254, 9, SS_PATHELLIPSIS
+    LTEXT   "", IDC_PROMPT_COUNT, 7, 45, 254, 9, SS_ENDELLIPSIS
+    LTEXT   "", IDC_PROMPT_PREV1, 10, 58, 251, 9, SS_ENDELLIPSIS
+    LTEXT   "", IDC_PROMPT_PREV2, 10, 68, 251, 9, SS_ENDELLIPSIS
+    LTEXT   "", IDC_PROMPT_PREV3, 10, 78, 251, 9, SS_ENDELLIPSIS
+    LTEXT   "", IDC_PROMPT_STATUS, 7, 94, 254, 9
+    PUSHBUTTON "&Edit in editor...", IDC_PROMPT_EDIT,   7, 116, 74, 16
+    PUSHBUTTON "&Reload", IDC_PROMPT_RELOAD,           85, 116, 50, 16
+    DEFPUSHBUTTON "OK", IDOK,                         140, 116, 60, 16
+    PUSHBUTTON "Cancel", IDCANCEL,                    201, 116, 60, 16
+END

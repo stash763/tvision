@@ -56,4 +56,18 @@
 #define IDC_UNDO_DISCARD          1454
 #define IDC_UNDO_STATUS           1455
 
+/* Prompts: the instruction file's user-facing parts.  The path, the line
+   count and the three preview rows are set at run time from the file, which
+   is the whole point of the Reload button, so they need numbers. */
+#define DLG_PROMPTS               1460
+#define IDC_PROMPT_BRIEF          1461
+#define IDC_PROMPT_PATH           1462
+#define IDC_PROMPT_COUNT          1463
+#define IDC_PROMPT_PREV1          1464
+#define IDC_PROMPT_PREV2          1465
+#define IDC_PROMPT_PREV3          1466
+#define IDC_PROMPT_EDIT           1467
+#define IDC_PROMPT_RELOAD         1468
+#define IDC_PROMPT_STATUS         1469
+
 #endif  /* ATUI_WINUI_DLGRES_H */

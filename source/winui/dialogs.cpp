@@ -860,6 +860,256 @@ static int winUndoDialog( void )
     return gDlgShown;
 }
 
+/* ------------------------------------------------------------ prompts ----- */
+
+/* The instruction file's parts a person can see, and the one they can change.  The
+ * file owns the instruction lines: this box reads them through pmPromptsView(),
+ * which loads the file every time it is called, and OK applies only the checkbox.
+ * That shape is the whole design -- the real editor may be sitting on the file with
+ * unsaved work, so a dialog that offered a second place to type them would be a
+ * second owner and a race with the first.
+ *
+ * "Edit in editor..." is new among this front's dialogs in one way: it starts another
+ * process, and on this platform that process owns the dialog for a while.  What was
+ * assumed here while this was written -- that cmd hands back as soon as an application
+ * with its own window is up, so notepad arrives and Reload is the user saying when --
+ * is not what happens, and the target is what said so: with the default editor,
+ * system("notepad <path>") had not returned while notepad was running and returned the
+ * moment notepad was stopped.  A command started this way waits for its application
+ * whether or not that application has a window, so the modal dialog and the disabled
+ * frame beneath it are frozen for the editor's lifetime.  An editor command that does
+ * not wait exists (`start notepad` returned with notepad still open, measured), and it
+ * is part of the editor the user configures, not of this dialog: the shared
+ * openPromptsEditor() in src/core/promptfile.cpp makes the call, and it makes it the
+ * same way for every Windows front, which is why this is recorded here rather than
+ * quietly worked around -- a front that overrode the user's editor command to launch it
+ * differently would be a second opinion about what "edit" means, and it would fix one
+ * front of several.
+ *
+ * So there is no "File saved by the editor." message either.  The tvision dialog says
+ * that, and on Unix it is true: system() waits for the editor and the file is saved
+ * when the call returns.  Here the call returning says one thing when the editor was
+ * notepad and another when it was `start notepad`, and a status line whose truth
+ * depends on a line of someone's configuration is worse than no status line, because
+ * the reader has to know the configuration to believe it.  What the front says is only
+ * that it started something and where to look when it has saved. */
+static PmPromptsView gPrompts;
+
+/* The widest text this dialog writes, beside the room it has to fit in, both in
+ * pixels and both read from the live controls.
+ *
+ * A static text does not scroll, does not ellipsize and does not say anything when it
+ * is handed more than it can draw: it wraps into its own height and clips whatever
+ * does not fit.  The undo header proved that much on screen, and this dialog is the
+ * one place the front is handed text it did not choose -- the path of a file it did
+ * not pick, and lines of prose from a file it does not own, fitted to the *column*
+ * width of a tvision dialog rather than to the pixel width of this one.  Which of the
+ * two is wider is not something to find out from a bug report about a cut-off
+ * sentence, so the numbers are written into the log on every fill: 512 px of text in
+ * 645 px of static is a fact, and 812 in 645 is a different one.
+ *
+ * The extent is measured in the control's own font rather than in the dialog's
+ * default, because they are the same font only by luck: the template asks for one and
+ * the system may substitute, which is the whole reason the number has to come from
+ * the window manager. */
+static void notePromptsWidths( HWND dlg )
+{
+    static const int kIds[] = { IDC_PROMPT_PATH, IDC_PROMPT_COUNT,
+                                IDC_PROMPT_PREV1, IDC_PROMPT_PREV2,
+                                IDC_PROMPT_PREV3, IDC_PROMPT_BRIEF };
+    HDC dc;
+    int widest = 0, room = 0, id = 0;
+    DWORD widestStyle = 0;
+    size_t i;
+
+    dc = GetDC( dlg );
+    if( dc == 0 )
+        return;
+
+    for( i = 0; i < sizeof( kIds ) / sizeof( kIds[ 0 ] ); ++i )
+        {
+        HWND ctl = GetDlgItem( dlg, kIds[ i ] );
+        WCHAR wide[ 192 ];
+        HFONT font, previous;
+        SIZE extent;
+        RECT rc;
+        int n;
+
+        if( ctl == 0 )
+            continue;
+        n = (int) GetWindowTextW( ctl, wide,
+                                  (int) ( sizeof( wide ) / sizeof( wide[ 0 ] ) ) - 1 );
+        if( n <= 0 )
+            continue;
+
+        extent.cx = 0;
+        extent.cy = 0;
+        font = (HFONT) SendMessage( ctl, WM_GETFONT, 0, 0 );
+        previous = font != 0 ? (HFONT) SelectObject( dc, font ) : 0;
+        GetTextExtentPoint32W( dc, wide, n, &extent );
+        if( previous != 0 )
+            SelectObject( dc, previous );
+        GetClientRect( ctl, &rc );
+
+        if( extent.cx > widest )
+            {
+            widest = extent.cx;
+            room = (int) ( rc.right - rc.left );
+            id = kIds[ i ];
+            widestStyle = (DWORD) GetWindowLong( ctl, GWL_STYLE );
+            }
+        }
+
+    ReleaseDC( dlg, dc );
+    /* The last words name what the control does with an overflow rather than
+     * repeating that the text is long: whether it marks the cut or loses it is the
+     * fact a reader needs, and it is a property of the window, so it is read off the
+     * window rather than assumed from the template.
+     *
+     * Both ellipsis styles are modifiers of a left-aligned static rather than kinds
+     * of static, so they sit above SS_TYPEMASK and the test is a plain mask.  The
+     * name has one L: SS_PATHELLIPSIS is what every Windows header has spelled it,
+     * including the ones whose documentation writes the style with three. */
+    winuiLog( "dialog: prompts widest text %d px in %d px of control %d%s\n",
+              widest, room, id,
+              widest <= room
+                  ? ""
+                  : (widestStyle & (SS_ENDELLIPSIS | SS_PATHELLIPSIS)) != 0
+                        ? ", cut short with an ellipsis"
+                        : ", CLIPPED WITH NO MARK" );
+}
+
+static void promptsFill( HWND dlg, const char *status )
+{
+    char text[ 256 ];
+    const int idPreview[ 3 ] = { IDC_PROMPT_PREV1, IDC_PROMPT_PREV2,
+                                 IDC_PROMPT_PREV3 };
+    int i;
+
+    pmPromptsView( &gPrompts );       // reads the file: this is what Reload means
+
+    sprintf( text, "Instructions file: %s", gPrompts.filePath );
+    setControlText( dlg, IDC_PROMPT_PATH, text );
+
+    sprintf( text, "%d lines. Editor: %s%s", gPrompts.lineCount,
+             gPrompts.editorName,
+             gPrompts.lineCount == 0 ? "  (Edit creates the file)" : "" );
+    setControlText( dlg, IDC_PROMPT_COUNT, text );
+
+    for( i = 0; i < 3; ++i )
+        {
+        if( gPrompts.preview[ i ][ 0 ] != '\0' )
+            sprintf( text, "| %s", gPrompts.preview[ i ] );
+        else if( gPrompts.lineCount > i )
+            strcpy( text, "|" );
+        else
+            strcpy( text, "| (empty -- nothing extra rides the request)" );
+        setControlText( dlg, idPreview[ i ], text );
+        }
+
+    /* BM_SETCHECK can set but not clear, which is why pmdlg.cpp asks the button what
+     * it already thinks and clicks it when the two disagree.  Win32's check-state
+     * message takes the state, so one call says both; copying PM's click would be
+     * keeping a workaround for an API that this one does not have. */
+    CheckDlgButton( dlg, IDC_PROMPT_BRIEF,
+                    gPrompts.hostBrief ? BST_CHECKED : BST_UNCHECKED );
+
+    if( status != 0 )
+        setControlText( dlg, IDC_PROMPT_STATUS, status );
+    notePromptsWidths( dlg );
+
+    winuiLog( "dialog: prompts filled, %d line(s), brief %d, editor [%s]\n",
+              gPrompts.lineCount, gPrompts.hostBrief, gPrompts.editorName );
+}
+
+static BOOL CALLBACK promptsProc( HWND hDlg, UINT msg, WPARAM wParam,
+                                  LPARAM lParam )
+{
+    (void) lParam;
+
+    switch( msg )
+        {
+    case WM_INITDIALOG:
+        promptsFill( hDlg, "OK keeps the checkbox; the lines belong to the file." );
+        gDlgShown = 1;      // on the screen: the wrapper answers this, not EndDialog
+        return TRUE;
+
+    case WM_COMMAND:
+        switch( LOWORD( wParam ) )
+            {
+        case IDC_PROMPT_EDIT:
+            {
+            const int before = gPrompts.lineCount;
+
+            /* No claim about what the editor did: pmPromptsEdit() reports nothing
+             * back, and the refill underneath this reads the file again whatever
+             * happened.  What is logged is the file's own line count before and after
+             * the call, which is how a run can tell an editor that was waited for
+             * from one that was started and left running.
+             *
+             * The status line says only that the editor was started, and points at the
+             * button that notices when it has saved.  That is the whole sentence this
+             * front can say without knowing what the user's editor command was. */
+            pmPromptsEdit();
+            promptsFill( hDlg, "Started the editor.  Reload reads the file again." );
+            winuiLog( "dialog: prompts editor started, lines %d -> %d\n",
+                      before, gPrompts.lineCount );
+            return TRUE;
+            }
+
+        case IDC_PROMPT_RELOAD:
+            promptsFill( hDlg, "Reloaded from the file." );
+            return TRUE;
+
+        case IDOK:
+            {
+            const int brief = IsDlgButtonChecked( hDlg, IDC_PROMPT_BRIEF )
+                                  == BST_CHECKED ? 1 : 0;
+
+            /* The checkbox and nothing else.  Saving the instruction lines from here
+             * would be the race the shape exists to avoid. */
+            winuiLog( "dialog: prompts accepted, brief %d, file still %d line(s)\n",
+                      brief, gPrompts.lineCount );
+            pmPromptsOk( brief );
+            EndDialog( hDlg, IDOK );
+            return TRUE;
+            }
+
+        case IDCANCEL:
+            winuiLog( "dialog: prompts closing, nothing applied\n" );
+            EndDialog( hDlg, IDCANCEL );
+            return TRUE;
+            }
+        return FALSE;
+
+    case WM_CLOSE:
+        EndDialog( hDlg, IDCANCEL );
+        return TRUE;
+        }
+    return FALSE;
+}
+
+static int winPromptsDialog( void )
+{
+    if( winuiFrameWindow() == 0 )
+        {
+        winuiLog( "dialog: prompts refused, no frame\n" );
+        return 0;
+        }
+
+    gDlgShown = 0;
+    winuiLog( "dialog: prompts opening\n" );
+    const int answer = DialogBoxParamW( GetModuleHandle( 0 ),
+                                        MAKEINTRESOURCEW( DLG_PROMPTS ),
+                                        winuiFrameWindow(),
+                                        (DLGPROC) promptsProc, 0 );
+    winuiLog( "dialog: prompts closed, answer %d\n", answer );
+
+    /* Nothing to undo: the file was not written, and the checkbox is only passed on
+     * through OK, as in the tvision dialog and pmdlg.cpp. */
+    return gDlgShown;
+}
+
 /* ------------------------------------------------------------ the kit ----- */
 
 /* Null everywhere this front has not written a dialog: a caller tests the field,
@@ -870,7 +1120,7 @@ static const PmDialogs kPmDialogs =
     &winThemeDialog,        // theme
     &winSwitchModelDialog,  // switchModel
     &winSettingsDialog,     // settings
-    0,                      // prompts
+    &winPromptsDialog,      // prompts
     0,                      // providers
     &winUndoDialog,         // undo
     0,                      // sessions
