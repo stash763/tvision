@@ -21,4 +21,10 @@
 #define IDC_MODEL_LIST        1411
 #define IDC_MODEL_HINT        1412
 
+/* Theme: the either/or the application's palette follows. */
+#define DLG_THEME             1420
+#define IDC_THEME_HINT        1421
+#define IDC_THEME_CLASSIC     1422
+#define IDC_THEME_DARK        1423
+
 #endif  /* ATUI_WINUI_DLGRES_H */

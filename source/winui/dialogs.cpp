@@ -98,7 +98,7 @@ extern "C" int  winuiTextToWide( const char *text, WCHAR *wide, int maxWide );
  * The W entry points, and the driver's conversion in between, because the bytes
  * pmAboutText() returns are the front's text and an A call would read them with the
  * machine's ANSI page: on a CP1252 desktop that turns a byte the grid draws as
- * e-acute into a euro sign, in a box sitting in front of that grid.  The caption goes
+ * C-cedilla into a euro sign, in a box sitting in front of that grid.  The caption goes
  * through as a wide literal, since it is this file's text rather than the
  * application's, and it has to keep matching the title the test harness looks for. */
 static int winAboutDialog( void )
@@ -127,6 +127,108 @@ static int winAboutDialog( void )
         winuiLog( "dialog: about refused, no frame\n" );
 
     return shown;       // 0 asks the application to draw its tvision box
+}
+
+/* --------------------------------------------------------------- theme ---- */
+
+/* Whether the dialog the kit last opened reached the screen, set by a dialog
+ * procedure and read by the wrapper after its modal loop ends.
+ *
+ * The kit's answer is fixed by the application rather than by taste: every call
+ * site in app.cpp reads `if (gPmDialogs && gPmDialogs->field &&
+ * gPmDialogs->field()) return;`, so non-zero means "a native dialog was shown, do
+ * not draw yours" and zero means "I have nothing for this".  It is not "the user
+ * accepted" -- PM returns whether the box was shown, cancel included -- and an
+ * implementation that answered IDOK-or-nothing would have the application draw its
+ * tvision picker immediately after a user cancelled the native one.
+ *
+ * Which is why this is the dialog procedure's answer and not DialogBoxParamW's.
+ * A missing template never reaches a procedure: the call returns -1 at once, and a
+ * wrapper that claimed "shown" for that would leave the screen with no dialog at
+ * all, the fallback suppressed by a claim this front could not keep.  PM's front
+ * keeps exactly this flag (pmdlg.cpp's gDlgShown) for exactly this reason. */
+static int gDlgShown;
+
+/* Two radio buttons with the application's palette behind them.
+ * pmThemeCurrent() says which one is checked when the box opens, pmThemeApply() is
+ * the whole of what the tvision picker's OK button did -- set the theme, re-render
+ * the screen in the new palette, save the setting -- and nothing in between knows
+ * what a theme is.  pmdlg.cpp's dialog is the same four controls with the same
+ * words; the caption is this front's own, in the form its dialogs use.
+ *
+ * BS_AUTORADIOBUTTON in the template does the either/or from a click, so
+ * WM_INITDIALOG has one job.  CheckRadioButton rather than the two BM_SETCHECK
+ * calls PM uses: it is the call that also settles the group's idea of which button
+ * is selected, and PM can afford BM_SETCHECK because its template ships the other
+ * radio unchecked, which is a fact about a template and not about this one. */
+static BOOL CALLBACK themeProc( HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam )
+{
+    (void) lParam;
+
+    switch( msg )
+        {
+    case WM_INITDIALOG:
+        CheckRadioButton( hDlg, IDC_THEME_CLASSIC, IDC_THEME_DARK,
+                          pmThemeCurrent() == 0 ? IDC_THEME_CLASSIC
+                                                : IDC_THEME_DARK );
+        gDlgShown = 1;
+        winuiLog( "dialog: theme, current %d\n", pmThemeCurrent() );
+        return TRUE;
+
+    case WM_COMMAND:
+        switch( LOWORD( wParam ) )
+            {
+        case IDOK:
+            /* Which one is on, asked the way PM asks it: the classic button speaks
+             * for the group, because a group of two cannot be in any other state.
+             * Anything that is not BST_CHECKED reads as "the other one", including
+             * a handle that went wrong -- an application that silently switched to
+             * classic is a worse failure than one that switched to what the screen
+             * was showing, and both are better than a dialog that could not say
+             * which it chose, which is why the choice is logged either way. */
+            {
+            const int classic = (int) SendDlgItemMessage( hDlg, IDC_THEME_CLASSIC,
+                                                          BM_GETCHECK, 0, 0 );
+            const int which = (classic == BST_CHECKED) ? 0 : 1;
+
+            winuiLog( "dialog: theme accepted %s\n",
+                      which == 0 ? "classic" : "dark" );
+            pmThemeApply( which );
+            EndDialog( hDlg, IDOK );
+            return TRUE;
+            }
+
+        case IDCANCEL:
+            EndDialog( hDlg, IDCANCEL );
+            return TRUE;
+            }
+        return FALSE;
+
+    case WM_CLOSE:
+        EndDialog( hDlg, IDCANCEL );
+        return TRUE;
+        }
+    return FALSE;
+}
+
+static int winThemeDialog( void )
+{
+    if( winuiFrameWindow() == 0 )
+        {
+        winuiLog( "dialog: theme refused, no frame\n" );
+        return 0;
+        }
+
+    gDlgShown = 0;
+    winuiLog( "dialog: theme opening\n" );
+    const int answer = DialogBoxParamW( GetModuleHandle( 0 ),
+                                        MAKEINTRESOURCEW( DLG_THEME ),
+                                        winuiFrameWindow(),
+                                        (DLGPROC) themeProc, 0 );
+    winuiLog( "dialog: theme closed, answer %d\n", answer );
+
+    /* Refusing a theme is not an event: no apply, no log beyond the closed line. */
+    return gDlgShown;
 }
 
 /* -------------------------------------------------------- switch model ---- */
@@ -176,6 +278,8 @@ static BOOL CALLBACK switchModelProc( HWND hDlg, UINT msg, WPARAM wParam,
             const int active = pmModelActive();
             if( active >= 0 && active < count )
                 SendMessage( list, LB_SETCURSEL, (WPARAM) active, 0 );
+            gDlgShown = 1;      // on the screen: see gDlgShown above and the
+                                // wrapper's answer, which is this, not EndDialog's
             winuiLog( "dialog: switch model, %d row(s), active %d\n", count, active );
             }
         return TRUE;
@@ -248,6 +352,7 @@ static int winSwitchModelDialog( void )
         return 0;
         }
 
+    gDlgShown = 0;
     winuiLog( "dialog: switch model opening\n" );
     /* DialogBoxParamW rather than A: no text crosses this call -- the caption and the
      * static's label come from the template, which stores them wide -- so the choice
@@ -264,11 +369,14 @@ static int winSwitchModelDialog( void )
                                         (DLGPROC) switchModelProc, 0 );
     winuiLog( "dialog: switch model closed, answer %d\n", answer );
 
-    if( answer != IDOK )
-        return 1;               // shown and refused: nothing to apply
+    /* Accepted: the application does the switch, the save and the status line.
+     * Refused: nothing to apply.  Both answer gDlgShown, because what the caller is
+     * asking is whether it should draw its own list, and a dialog that appeared and
+     * was said "no" to is still a dialog that appeared. */
+    if( answer == IDOK )
+        pmModelChosen( gModelChosenIndex );
 
-    pmModelChosen( gModelChosenIndex );
-    return 1;
+    return gDlgShown;
 }
 
 /* ------------------------------------------------------------ the kit ----- */
@@ -278,7 +386,7 @@ static int winSwitchModelDialog( void )
 static const PmDialogs kPmDialogs =
     {
     &winAboutDialog,        // about
-    0,                      // theme
+    &winThemeDialog,        // theme
     &winSwitchModelDialog,  // switchModel
     0,                      // settings
     0,                      // prompts

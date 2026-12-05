@@ -30,3 +30,21 @@ BEGIN
     DEFPUSHBUTTON "OK", IDOK, 60, 167, 60, 16
     PUSHBUTTON "Cancel", IDCANCEL, 120, 167, 60, 16
 END
+
+/* Theme: two radio buttons, the same four controls as tools/os2/atuipm.rc's 901
+   with the same words.  WS_GROUP opens the radio group at the first button and
+   again at OK, because a group is what BS_AUTORADIOBUTTON makes mutually
+   exclusive -- leave the buttons out of the split and the arrow keys walk from
+   "Classic" into "OK", which is a keyboard that does not match the mouse. */
+DLG_THEME DIALOG DISCARDABLE 0, 0, 168, 84
+STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "atui - Theme"
+FONT 8, "MS Sans Serif"
+BEGIN
+    LTEXT       "Color theme:", IDC_THEME_HINT,    7,  7, 154, 10
+    AUTORADIOBUTTON "&Classic", IDC_THEME_CLASSIC, 12, 25, 80, 10,
+                                                    WS_GROUP | WS_TABSTOP
+    AUTORADIOBUTTON "&Dark",    IDC_THEME_DARK,    12, 39, 80, 10
+    DEFPUSHBUTTON "OK", IDOK,    34, 61, 60, 16,    WS_GROUP
+    PUSHBUTTON "Cancel", IDCANCEL, 96, 61, 60, 16
+END
