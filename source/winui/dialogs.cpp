@@ -1158,14 +1158,14 @@ static int winPromptsDialog( void )
  * The second is that a field's ceiling is the store's, not the toolkit's.  Each of the
  * five writes back into a fixed array in PmProvider -- 63, 127, 63, 127, 15 -- and an
  * edit control on its own accepts a great deal more: the five arrived at init with a
- * limit of 30000 characters each under wine, which the front replaces with the store's
- * own numbers (the log says what it found, so the number for the machine a run is on is
- * in that run's log rather than in a comment).  What the limit buys is bounded typing
- * and pasting, and it does not bound every way text gets in -- measured, SetWindowText
- * put 140 characters into the field this dialog had just limited to 127 -- so the copy
- * out is still what protects the store, and getControlText() says out loud when it cuts.
- * Both halves are worth having: the limit is the one a person can see, and the copy is
- * the one that cannot be talked around.
+ * limit of 30000 characters each, read the same on the Windows 10 target as under wine,
+ * which the front replaces with the store's own numbers.  (The log says what it found on
+ * the machine a run is on, so nobody has to believe this number from here.)  What the
+ * limit buys is bounded typing and pasting, and it does not bound every way text gets
+ * in -- measured, SetWindowText put 140 characters into the field this dialog had just
+ * limited to 127 -- so the copy out is still what protects the store, and
+ * getControlText() says out loud when it cuts.  Both halves are worth having: the limit
+ * is the one a person can see, and the copy is the one that cannot be talked around.
  *
  * Refresh reads the url and key as typed, uncommitted edits included, and saves
  * nothing: a person who has retyped the fields and presses Refresh means the server in
