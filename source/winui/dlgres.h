@@ -91,4 +91,19 @@
 #define IDC_PROV_REFRESH          1483
 #define IDC_PROV_STATUS           1484
 
+/* Sessions: the conversations this run holds.  The list and the title field are
+   what the verbs read; the header, every row and the status line are written at
+   run time from the application, so all three need numbers.  Switch is IDOK --
+   not a number of this front's, because the template's default button and
+   Escape-to-Cancel are Windows' own behaviour and renumbering them would take
+   both away. */
+#define DLG_SESSIONS              1490
+#define IDC_SESS_HEADER           1491
+#define IDC_SESS_STATUS           1492
+#define IDC_SESS_LIST             1493
+#define IDC_SESS_TITLE            1494
+#define IDC_SESS_NEW              1495
+#define IDC_SESS_RENAME           1496
+#define IDC_SESS_DELETE           1497
+
 #endif  /* ATUI_WINUI_DLGRES_H */

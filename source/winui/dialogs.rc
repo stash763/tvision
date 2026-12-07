@@ -248,3 +248,42 @@ BEGIN
     DEFPUSHBUTTON "OK", IDOK,                    160, 224, 60, 16, WS_GROUP
     PUSHBUTTON "Cancel", IDCANCEL,               224, 224, 60, 16
 END
+
+/* Sessions: the conversations this run holds -- pmdlg.cpp's 907 and the tvision
+   SessionsDialog, same arrangement: the header line and the status line above the
+   list, the tall list itself, one field that is the title New and Rename take, and
+   the verbs along the bottom.  Two lines of text rather than one, because the
+   application says two things at once here: what a session is and which one is
+   current (header), and what happened to the last verb (status).
+   Switch is IDOK rather than this front's own number, which buys two behaviours no
+   code of this front's should reimplement: double-clicking a row visits it, and
+   Escape refuses.  The list has no LBS_SORT, but nothing in dialogs.cpp depends on
+   that -- a row is read by the ordinal its label opens with, the same number the
+   PM and tvision lists read -- so a later edit that added sorting would leave this
+   dialog answering for the right session, which is the point of identity that
+   travels with its row.  WS_TABSTOP is spelled out on the list for the reason
+   recorded at DLG_SWITCH_MODEL: the resource compiler does not add it to a list box
+   here, and a keyboard user who cannot reach the list can reach Switch and be told
+   no, forever.  Both top lines carry SS_ENDELLIPSIS because a session title is
+   whatever the first message's first line was, and a header whose tail is a pixel
+   of ellipsis still says which conversation is current. */
+DLG_SESSIONS DIALOG DISCARDABLE 0, 0, 300, 208
+STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "atui - Sessions"
+FONT 8, "MS Sans Serif"
+BEGIN
+    LTEXT   "", IDC_SESS_HEADER,                     7,   7, 286, 9,
+                                                   SS_ENDELLIPSIS
+    LTEXT   "", IDC_SESS_STATUS,                    7,  18, 286, 9,
+                                                   SS_ENDELLIPSIS
+    LISTBOX IDC_SESS_LIST,                          7,  31, 286, 118,
+                            LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP
+    LTEXT   "Title:", -1,                           7, 158,  30, 9
+    EDITTEXT IDC_SESS_TITLE,                       42, 156, 251, 12,
+                                                   ES_AUTOHSCROLL | WS_GROUP
+    PUSHBUTTON "New", IDC_SESS_NEW,                 7, 176,  48, 15, WS_GROUP
+    PUSHBUTTON "Rename", IDC_SESS_RENAME,          59, 176,  56, 15
+    PUSHBUTTON "Delete", IDC_SESS_DELETE,         119, 176,  52, 15
+    DEFPUSHBUTTON "Switch", IDOK,                 175, 176,  54, 16, WS_GROUP
+    PUSHBUTTON "Cancel", IDCANCEL,                233, 176,  60, 16
+END

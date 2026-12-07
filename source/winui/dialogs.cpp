@@ -1194,8 +1194,13 @@ static void providersStatus( HWND dlg, const char *text )
  *
  * EM_LIMITTEXT is the spelling this SDK has always had; EM_SETLIMITTEXT is the same
  * message under a later name (winuser.h says so: "EM_SETLIMITTEXT EM_LIMITTEXT
- * ;win40 Name change"), and the older one is what a Win16 build will still find. */
-static void limitField( HWND dlg, int id, int bytes, const char *field )
+ * ;win40 Name change"), and the older one is what a Win16 build will still find.
+ *
+ * `dialog` names which box the line is about, because two of them now share this
+ * helper and a log that says "limit 30000 -> 80" without saying whose field it is
+ * describes nothing. */
+static void limitField( HWND dlg, int id, int bytes,
+                        const char *dialog, const char *field )
 {
     const HWND ctl = GetDlgItem( dlg, id );
 
@@ -1207,7 +1212,7 @@ static void limitField( HWND dlg, int id, int bytes, const char *field )
         const int was = (int) SendMessage( ctl, EM_GETLIMITTEXT, 0, 0 );
 
         SendMessage( ctl, EM_LIMITTEXT, (WPARAM) bytes, 0 );
-        winuiLog( "dialog: providers %s limit %d -> %d\n", field, was, bytes );
+        winuiLog( "dialog: %s %s limit %d -> %d\n", dialog, field, was, bytes );
         }
 }
 
@@ -1397,11 +1402,11 @@ static BOOL CALLBACK providersProc( HWND hDlg, UINT msg, WPARAM wParam,
         providersFillFields( hDlg );
         /* The store's ceilings, put on the controls.  See the paragraph at the top of
          * this section for why the number belongs on the edit and not on the way out. */
-        limitField( hDlg, IDC_PROV_NAME, 63, "name" );
-        limitField( hDlg, IDC_PROV_URL, 127, "url" );
-        limitField( hDlg, IDC_PROV_KEY, 63, "key" );
-        limitField( hDlg, IDC_PROV_MODEL, 127, "model" );
-        limitField( hDlg, IDC_PROV_TEMP, 15, "temp" );
+        limitField( hDlg, IDC_PROV_NAME, 63, "providers", "name" );
+        limitField( hDlg, IDC_PROV_URL, 127, "providers", "url" );
+        limitField( hDlg, IDC_PROV_KEY, 63, "providers", "key" );
+        limitField( hDlg, IDC_PROV_MODEL, 127, "providers", "model" );
+        limitField( hDlg, IDC_PROV_TEMP, 15, "providers", "temp" );
         gDlgShown = 1;      // on the screen: the wrapper answers this, not EndDialog
         return TRUE;
 
@@ -1588,6 +1593,349 @@ static int winProvidersDialog( void )
     return gDlgShown;
 }
 
+/* ------------------------------------------------------------ sessions ---- */
+
+/* The conversations this run holds: a list of titles, one field that is the title
+ * New and Rename take, and four verbs.  It is pmdlg.cpp's 907 and the tvision
+ * SessionsDialog over the same nine functions of pmdialogs.h, because which
+ * conversation is live, whether a reply is in flight, and what sixteen of anything
+ * means are application knowledge rather than the front's.
+ *
+ * A row names its session by the number its text opens with -- what the other two
+ * fronts read, and why they read it is in sessionLabel_(): a list box sorts, so a
+ * row's position is not the store's index while the ordinal is.  This template does
+ * not sort, so here the two answers happen to agree, and the ordinal is still the
+ * one used: a front that relied on positions would be relying on a line of a .rc
+ * file, whereas the number is written into the label by the same call that wrote the
+ * title beside it.  The undo list argues the case at length; this is that argument
+ * applied to a second dialog rather than a copy of its paragraph.
+ *
+ * What an ordinal cannot survive is a store changed by something outside this box,
+ * because the rows are rebuilt only after a verb: a session removed elsewhere leaves
+ * rows whose numbers describe a store that no longer exists, and the next click
+ * reads one of those numbers.  Neither PM nor tvision notices unless the number has
+ * fallen outside the list, and this front matches them.  Inventing a fourth opinion
+ * would mean this dialog refusing things the PM one accepts, and a person who uses
+ * both would meet two grammars in one product; the cost of the shared behaviour is
+ * measured instead (ATUI_SESS_CUT), so that what it can do is a recorded answer and
+ * not a paragraph saying it is fine.
+ *
+ * Switch is the default button, which is a decision rather than a layout: a double
+ * click on a row visits it, and the row that is already current answers pmSessOK and
+ * closes, that being the application's own no-op.  The other three verbs keep the box
+ * open, because the box is the only place the list exists -- after New the user
+ * should watch the row appear rather than be handed back a desktop.  A refused Switch
+ * also stays open, which is pmdlg.cpp's call and worth stating: closing there would
+ * report success through the kit's return value while the application is still looking
+ * at the old conversation, and the reason would have been clipped by the status static
+ * on its way past.
+ *
+ * The status line says pmdlg.cpp's words for these facts, including "Pick a row
+ * first." where the tvision dialog says "Pick a session first." and
+ * "Pick a session to switch to."; PM compressed those to one sentence and this front
+ * follows PM, the way it has followed it for every other box.  The header says
+ * "Current: 3" for the same reason, though tvision names the session there instead. */
+
+/* The title field's ceiling.  Not the store's: SessionStore holds a std::string and
+ * refuses only a blank, so it has no number to lend.  tvision's TInputLine is 80
+ * characters, and that is the width a title has always had in this product, so a
+ * native box that accepted five hundred bytes would be a way to get a settings file
+ * the console front could not have written.  The number a control arrived with is
+ * logged beside it, because "80" is a choice and "30000" is a fact about the machine. */
+static const int kSessTitleMax = 80;
+
+static void sessionsStatusText( HWND dlg, const char *line )
+{
+    setControlText( dlg, IDC_SESS_STATUS, line );
+    winuiLog( "dialog: sessions status [%s]\n", line );
+}
+
+/* What a verb's answer means, in the words the PM box uses.  pmSessOK falls through
+ * to the caller's "it worked" sentence, exactly as pmdlg.cpp's sessSay_ does, which
+ * also means an unexpected code arrives as that sentence -- a dialog that invented a
+ * fifth refusal word would be saying something no other front says. */
+static void sessionsStatus( HWND dlg, int code, const char *didIt )
+{
+    const char *why;
+
+    switch( code )
+        {
+    case pmSessBusy:    why = "Finish the current reply first.";      break;
+    case pmSessNoRow:   why = "Pick a row first.";                    break;
+    case pmSessNoTitle: why = "Write a title first.";                 break;
+    case pmSessFull:    why = "Sixteen sessions is what this keeps."; break;
+    default:            why = didIt;                                  break;
+        }
+    sessionsStatusText( dlg, why );
+}
+
+/* Rebuilds the rows and the header.  The list keeps no selection across this, which
+ * is what the other two fronts do as well -- the rows come from the store, so the
+ * old selection is a position in a list that no longer exists -- and it is why the
+ * verbs say what they did in the status line rather than leaving the user to find
+ * the row that moved. */
+static void sessionsFill( HWND dlg )
+{
+    const HWND list = GetDlgItem( dlg, IDC_SESS_LIST );
+    const int count = pmSessionsCount();
+    WCHAR row[ 256 ];
+    char header[ 256 ];
+    HDC dc;
+    HFONT font, previous;
+    int i, widest;
+
+    if( list == 0 )
+        return;
+
+    SendMessage( list, LB_RESETCONTENT, 0, 0 );
+    for( i = 0; i < count; ++i )
+        {
+        /* Converted as it goes, because pmSessionsLabel() reuses one static string:
+         * by the time the next call returns, the previous row's text is gone. */
+        winuiTextToWide( pmSessionsLabel( i ), row,
+                         (int) ( sizeof( row ) / sizeof( row[ 0 ] ) ) );
+        SendMessageW( list, LB_ADDSTRING, 0, (LPARAM) row );
+        }
+
+    /* A session's title is the first line of its first message, so a row can be
+     * longer than the dialog.  Measured in the list's own font and handed to the
+     * control as the undo list does, so that the bar's size is the text's size
+     * rather than a guess: GetDC because this runs at init and after a verb, not
+     * in response to a paint. */
+    widest = 0;
+    dc = GetDC( list );
+    font = (HFONT) SendMessage( list, WM_GETFONT, 0, 0 );
+    previous = font != 0 ? (HFONT) SelectObject( dc, font ) : 0;
+    for( i = 0; i < count; ++i )
+        {
+        if( SendMessageW( list, LB_GETTEXT, (WPARAM) i, (LPARAM) row ) != LB_ERR )
+            {
+            SIZE extent;
+
+            if( GetTextExtentPoint32W( dc, row, (int) wcslen( row ), &extent )
+                && extent.cx > widest )
+                widest = extent.cx;
+            }
+        }
+    if( previous != 0 )
+        SelectObject( dc, previous );
+    ReleaseDC( list, dc );
+    SendMessage( list, LB_SETHORIZONTALEXTENT, (WPARAM) ( widest + 8 ), 0 );
+
+    sprintf( header, "Each session is its own conversation. Current: %d",
+             pmSessionsActive() + 1 );
+    setControlText( dlg, IDC_SESS_HEADER, header );
+
+    {
+    RECT work;
+
+    GetClientRect( list, &work );
+    winuiLog( "dialog: sessions list, %d session(s), active %d, header [%s],"
+              " widest %d px in %d px of list\n",
+              count, pmSessionsActive(), header, widest,
+              (int) ( work.right - work.left ) );
+    }
+}
+
+/* Which session the selected row means, by the number its text opens with, so the
+ * answer does not depend on whether anything sorted the list.  -1 covers everything
+ * the box cannot act on -- nothing selected, a row that does not start with a digit,
+ * and a number the store no longer holds -- which is how pmdlg.cpp and the tvision
+ * dialog both fold them; the log keeps the third apart, because that one is the
+ * interesting case rather than a missed click. */
+static int sessionsWhich( HWND dlg )
+{
+    const HWND list = GetDlgItem( dlg, IDC_SESS_LIST );
+    WCHAR wide[ 256 ];
+    char shown[ 200 ], digits[ 12 ];
+    const int count = pmSessionsCount();
+    int sel, i = 0, which;
+
+    if( list == 0 )
+        return -1;
+    sel = (int) SendMessage( list, LB_GETCURSEL, 0, 0 );
+    if( sel == LB_ERR || sel < 0 )
+        return -1;
+    if( SendMessageW( list, LB_GETTEXT, (WPARAM) sel, (LPARAM) wide ) == LB_ERR )
+        return -1;
+    winuiWideToText( wide, shown, (int) sizeof( shown ) );
+
+    while( shown[ i ] != '\0' && shown[ i ] >= '0' && shown[ i ] <= '9' )
+        ++i;
+    if( i == 0 )
+        {
+        winuiLog( "dialog: sessions row %d [%s] opens with no ordinal\n",
+                  sel, shown );
+        return -1;
+        }
+    /* The digits go in a buffer of their own -- twelve of them, which is more than
+     * atol() can usefully read out of a row and less than nothing would guard.  The
+     * row's whole text stays in `shown`, because the log of this dialog is the place
+     * where "the row said 3." and "the store index is 2" have to be readable apart:
+     * they are one-based and zero-based versions of one fact, and the case where they
+     * disagree with reality (a store changed from outside) is legible in no other
+     * line. */
+    if( i >= (int) sizeof( digits ) )
+        i = (int) sizeof( digits ) - 1;
+    memcpy( digits, shown, (size_t) i );
+    digits[ i ] = '\0';
+    which = (int) atol( digits ) - 1;
+    if( which < 0 || which >= count )
+        {
+        winuiLog( "dialog: sessions row %d [%s] names session %d and the store holds"
+                  " %d: treating it as no row\n", sel, shown, which + 1, count );
+        return -1;
+        }
+    winuiLog( "dialog: sessions row %d [%s] means store index %d\n",
+              sel, shown, which );
+    return which;
+}
+
+/* The title field, copied out at the field's own width.
+ *
+ * The buffer *is* the ceiling, and deliberately so.  EM_LIMITTEXT bounds typing and
+ * pasting, and measured on this front's other form it does not bound SetWindowText --
+ * 140 characters went into a control limited to 127 -- so the copy is what the store
+ * actually relies on.  A first version used a roomy 160-byte buffer here, and the run
+ * named for it (ATUI_TYPE=fill:120) showed the store holding all 120 x's: the ceiling
+ * had been written into the template and the log and then quietly undone by the local
+ * variable that read the field.  So the copy is kSessTitleMax+1 wide, which is what
+ * tvision's input line could have produced and what the settings file has always
+ * held, and getControlText() says out loud how much it dropped. */
+static void sessionsTitle( HWND dlg, char *out, int maxBytes )
+{
+    out[ 0 ] = '\0';
+    getControlText( dlg, IDC_SESS_TITLE, out, maxBytes );
+}
+
+static void sessionsDoNew( HWND dlg )
+{
+    char title[ kSessTitleMax + 1 ];
+
+    sessionsTitle( dlg, title, (int) sizeof( title ) );
+    sessionsStatus( dlg, pmSessionsNew( title ), "New session, and you are in it." );
+    sessionsFill( dlg );
+}
+
+static void sessionsDoRename( HWND dlg )
+{
+    char title[ kSessTitleMax + 1 ];
+    const int which = sessionsWhich( dlg );
+
+    if( which < 0 )
+        {
+        sessionsStatus( dlg, pmSessNoRow, "" );
+        return;
+        }
+    sessionsTitle( dlg, title, (int) sizeof( title ) );
+    sessionsStatus( dlg, pmSessionsRename( which, title ), "Renamed." );
+    sessionsFill( dlg );
+}
+
+static void sessionsDoDelete( HWND dlg )
+{
+    const int which = sessionsWhich( dlg );
+
+    if( which < 0 )
+        {
+        sessionsStatus( dlg, pmSessNoRow, "" );
+        return;
+        }
+    /* The store is never empty: deleting the last conversation leaves a fresh one in
+     * its seat, which is the application's rule rather than this box's, and the
+     * refill is what shows it. */
+    sessionsStatus( dlg, pmSessionsDelete( which ), "Deleted." );
+    sessionsFill( dlg );
+}
+
+static BOOL CALLBACK sessionsProc( HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam )
+{
+    (void) lParam;
+
+    switch( msg )
+        {
+    case WM_INITDIALOG:
+        sessionsFill( hDlg );
+        limitField( hDlg, IDC_SESS_TITLE, kSessTitleMax, "sessions", "title" );
+        sessionsStatusText( hDlg, "New starts a conversation and moves you into it." );
+        gDlgShown = 1;      // on the screen: the wrapper answers this, not EndDialog
+        return TRUE;
+
+    case WM_COMMAND:
+        switch( LOWORD( wParam ) )
+            {
+        case IDC_SESS_NEW:
+            sessionsDoNew( hDlg );
+            return TRUE;
+
+        case IDC_SESS_RENAME:
+            sessionsDoRename( hDlg );
+            return TRUE;
+
+        case IDC_SESS_DELETE:
+            sessionsDoDelete( hDlg );
+            return TRUE;
+
+        case IDOK:      // Switch
+            {
+            const int which = sessionsWhich( hDlg );
+
+            if( which < 0 )
+                {
+                sessionsStatus( hDlg, pmSessNoRow, "" );
+                return TRUE;
+                }
+            const int code = pmSessionsSwitch( which );
+
+            if( code != pmSessOK )
+                {
+                /* Stay open: nothing moved, and the reason is the whole answer. */
+                sessionsStatus( hDlg, code, "" );
+                return TRUE;
+                }
+            winuiLog( "dialog: sessions switched to %d\n", which );
+            EndDialog( hDlg, IDOK );
+            return TRUE;
+            }
+
+        case IDCANCEL:
+            winuiLog( "dialog: sessions closing\n" );
+            EndDialog( hDlg, IDCANCEL );
+            return TRUE;
+            }
+        return FALSE;
+
+    case WM_CLOSE:
+        EndDialog( hDlg, IDCANCEL );
+        return TRUE;
+        }
+    return FALSE;
+}
+
+static int winSessionsDialog( void )
+{
+    /* No "declined" path, unlike the providers box: the session store always holds at
+     * least one conversation, so there is always something to list. */
+    if( winuiFrameWindow() == 0 )
+        {
+        winuiLog( "dialog: sessions refused, no frame\n" );
+        return 0;
+        }
+
+    gDlgShown = 0;
+    winuiLog( "dialog: sessions opening\n" );
+    const int answer = DialogBoxParamW( GetModuleHandle( 0 ),
+                                        MAKEINTRESOURCEW( DLG_SESSIONS ),
+                                        winuiFrameWindow(),
+                                        (DLGPROC) sessionsProc, 0 );
+    winuiLog( "dialog: sessions closed, answer %d\n", answer );
+
+    /* Switch is the only verb that ends the box, and a refusal to switch does not:
+     * the answer Windows returns says which, and the store says whether anything
+     * moved, which is why the harness prints both. */
+    return gDlgShown;
+}
+
 /* ------------------------------------------------------------ the kit ----- */
 
 /* Null everywhere this front has not written a dialog: a caller tests the field,
@@ -1601,9 +1949,16 @@ static const PmDialogs kPmDialogs =
     &winPromptsDialog,      // prompts
     &winProvidersDialog,    // providers
     &winUndoDialog,         // undo
-    0,                      // sessions
+    &winSessionsDialog,     // sessions
     0,                      // status
     0,                      // keysToPage
+
+    /* Null, and null is the right answer here rather than work not done: this front
+     * has no native menu bar to keep in step.  hardwwin.cpp creates no menu (no
+     * CreateMenu, no AppendMenu anywhere in it) and the Sessions menu is tvision's
+     * own, drawn in the grid from the store at paint time, so it cannot drift from
+     * it.  The field exists for PM, whose menu is a toolkit object holding a copy of
+     * every title. */
     0                       // sessionsMenuChanged
     };
 
