@@ -70,4 +70,25 @@
 #define IDC_PROMPT_RELOAD         1468
 #define IDC_PROMPT_STATUS         1469
 
+/* Providers: the store's editor -- the list, the five fields, the model
+   list, and the three verbs that persist on the spot.  Everything the
+   dialog can change is addressed through these.  A provider's row IS the
+   store's index, checked against the row's text rather than parsed out of
+   it (see providerIndexForRow in dialogs.cpp); a model row's text is the
+   value itself, because the store keys models by name. */
+#define DLG_PROVIDERS             1470
+#define IDC_PROV_LIST             1472
+#define IDC_PROV_NEW              1473
+#define IDC_PROV_DELETE           1474
+#define IDC_PROV_ACTIVE           1475
+#define IDC_PROV_NAME             1476
+#define IDC_PROV_URL              1477
+#define IDC_PROV_KEY              1478
+#define IDC_PROV_MODEL            1479
+#define IDC_PROV_TEMP             1480
+#define IDC_PROV_RESEND           1481
+#define IDC_PROV_MODELS           1482
+#define IDC_PROV_REFRESH          1483
+#define IDC_PROV_STATUS           1484
+
 #endif  /* ATUI_WINUI_DLGRES_H */

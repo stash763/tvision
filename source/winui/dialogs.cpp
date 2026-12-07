@@ -415,9 +415,28 @@ static void setControlText( HWND dlg, int id, const char *text )
 static void getControlText( HWND dlg, int id, char *out, int maxBytes )
 {
     WCHAR wide[ 160 ];
+    const HWND ctl = GetDlgItem( dlg, id );
+
+    if( ctl == 0 )
+        {
+        out[ 0 ] = '\0';
+        return;
+        }
+
+    /* Measured on the providers dialog's url field, which carries this function: a
+     * control holds more than the store's field even after this dialog has put its
+     * EM_LIMITTEXT on it, because that limit stops typing and pasting and not
+     * SetWindowText -- 140 characters went in and 140 stayed with the limit set to 127.
+     * The copy is therefore the last thing standing between an over-long value and a
+     * silent loss, so when it does lose something that is said out loud: which control,
+     * how much it held, and how much the caller could take. */
+    const int held = (int) SendMessage( ctl, WM_GETTEXTLENGTH, 0, 0 );
 
     GetDlgItemTextW( dlg, id, wide, (int) ( sizeof( wide ) / sizeof( wide[ 0 ] ) ) );
     winuiWideToText( wide, out, maxBytes );
+    if( held > maxBytes - 1 )
+        winuiLog( "dialog: control %d holds %d character(s), the field takes %d:"
+                  " %d dropped\n", id, held, maxBytes - 1, held - (maxBytes - 1) );
 }
 
 static long fieldLong( HWND dlg, int id, long keep )
@@ -1110,6 +1129,465 @@ static int winPromptsDialog( void )
     return gDlgShown;
 }
 
+/* ------------------------------------------------------------ providers ----- */
+
+/* The store's editor: the providers, five fields, a checkbox, the models of the one
+ * being edited, and the three verbs that persist on the spot.  The application's half
+ * is pmdialogs.h's eleven functions and the persistence split they were written
+ * around -- field edits commit on OK, New, Delete, Make active and picking a model
+ * save where they stand, Refresh touches memory only -- and pmdlg.cpp is the shape
+ * this one matches, down to the words the status line says, because three dialogs
+ * with three vocabularies are three things a person has to learn.
+ *
+ * What is this front's own is two decisions, both about identity, and the first is
+ * the one worth the paragraph.  A PM list box sorts unless told otherwise, so
+ * pmdlg.cpp resolves a provider from the row's *text* with the active marker's
+ * trailing space and asterisk trimmed off -- correct, and correct until a provider is
+ * named something that ends in one of those characters, at which point the lookup can
+ * answer for a different provider than the row that was clicked.  This front does not
+ * sort, so the row's position IS the store's index and nothing has to be parsed out of
+ * the display.  The position is not left uncheckable either, because the assumption's
+ * failure is silent and misdirected -- a dialog that edits the provider next to the
+ * one that was clicked reads like a typo in a settings file -- so before a row means
+ * anything its text is read back and compared, whole and untrimmed, with the exact
+ * string this front paints at that index by the same function that painted it.  A
+ * disagreement refuses the action and logs both strings.  One strcmp buys the
+ * difference between the row you clicked and its neighbour, and it cannot be confused
+ * by a name that ends in " *", which is what the trimming was for in the first place.
+ *
+ * The second is that a field's ceiling is the store's, not the toolkit's.  Each of the
+ * five writes back into a fixed array in PmProvider -- 63, 127, 63, 127, 15 -- and an
+ * edit control on its own accepts a great deal more: the five arrived at init with a
+ * limit of 30000 characters each under wine, which the front replaces with the store's
+ * own numbers (the log says what it found, so the number for the machine a run is on is
+ * in that run's log rather than in a comment).  What the limit buys is bounded typing
+ * and pasting, and it does not bound every way text gets in -- measured, SetWindowText
+ * put 140 characters into the field this dialog had just limited to 127 -- so the copy
+ * out is still what protects the store, and getControlText() says out loud when it cuts.
+ * Both halves are worth having: the limit is the one a person can see, and the copy is
+ * the one that cannot be talked around.
+ *
+ * Refresh reads the url and key as typed, uncommitted edits included, and saves
+ * nothing: a person who has retyped the fields and presses Refresh means the server in
+ * the fields, and a Refresh that asked the last saved one would answer about the wrong
+ * machine in a way that looks like the wrong machine's fault.  That is the tvision
+ * reading and the PM reading, and the error it reports goes to the status line whole --
+ * in the log, which does not clip, because the static does. */
+static int gProvEditing;        /* which provider the fields describe */
+static int gProvRow;            /* the list row already applied for it */
+static int gProvModelRow;       /* the model row already applied, to no action */
+
+static void providersStatus( HWND dlg, const char *text )
+{
+    /* Logged as well as shown: the status static is 286 dialog units with
+     * SS_ENDELLIPSIS, and the refresh path hands back an error string of up to 200
+     * bytes -- a clipped error is an error nobody can read, and the log is where the
+     * whole sentence still exists. */
+    setControlText( dlg, IDC_PROV_STATUS, text );
+    winuiLog( "dialog: providers status [%s]\n", text );
+}
+
+/* One edit's ceiling, set to what the store's field can hold.  The number it found
+ * there is logged, because the reason this function exists is a property of the
+ * platform rather than a choice, and the next person to read it should not have to
+ * take that on faith: `was` is how much the control would accept on its own.
+ *
+ * EM_LIMITTEXT is the spelling this SDK has always had; EM_SETLIMITTEXT is the same
+ * message under a later name (winuser.h says so: "EM_SETLIMITTEXT EM_LIMITTEXT
+ * ;win40 Name change"), and the older one is what a Win16 build will still find. */
+static void limitField( HWND dlg, int id, int bytes, const char *field )
+{
+    const HWND ctl = GetDlgItem( dlg, id );
+
+    /* The null test is not ceremony: SendMessage to a null window handle is a message
+     * to the desktop window, and a dialog whose control was missed would then appear to
+     * work. */
+    if( ctl != 0 )
+        {
+        const int was = (int) SendMessage( ctl, EM_GETLIMITTEXT, 0, 0 );
+
+        SendMessage( ctl, EM_LIMITTEXT, (WPARAM) bytes, 0 );
+        winuiLog( "dialog: providers %s limit %d -> %d\n", field, was, bytes );
+        }
+}
+
+static void providerRowText( HWND list, int row, char *out, int maxBytes )
+{
+    WCHAR wide[ 160 ];       /* the longest row is 63 + " *": 160 wide is room */
+
+    out[ 0 ] = '\0';
+    if( SendMessageW( list, LB_GETTEXT, (WPARAM) row, (LPARAM) wide ) != LB_ERR )
+        winuiWideToText( wide, out, maxBytes );
+}
+
+/* What row i of the providers list says, in the store's order, with tvision's " *"
+ * on the active one.  One function builds it, and two callers use it: the code that
+ * paints the rows and the code that checks a row it is about to act on.  That is the
+ * whole point of writing it down once -- the check is only worth what it costs to keep
+ * it in step with the display, and a second copy of the format is where that drifts.
+ *
+ * This CRT has no snprintf, so the bound is arithmetic rather than enforced: the
+ * longest name the store can hold is 63 bytes and the marker is two, so every caller
+ * needs 66 and the two in this file pass buffers of 96 and 128. */
+static void providerRowFor( int i, char *out, int maxBytes )
+{
+    (void) maxBytes;      /* see the arithmetic above */
+    sprintf( out, "%s%s", pmProvName( i ), i == pmProvActive() ? " *" : "" );
+}
+
+/* Which provider a row of the list means: the row's position, provided the row's text
+ * is still exactly what this front painted there.
+ *
+ * The position is the identity, because the template does not sort and the rows are
+ * added in the store's order.  The comparison is not what finds the provider -- it is
+ * what refuses to answer when the list and the store no longer agree, which is the
+ * only way a wrong answer here would ever be seen: a box that edits the neighbour of
+ * the row that was clicked looks like a typo in a settings file, not like a dialog
+ * bug.  A sort that arrived in a later template edit, a row removed by something
+ * outside this dialog, a store that changed while the box was open: all of them show
+ * up as a row whose text is not the text that went in.
+ *
+ * The comparison is exact and untrimmed, which is the difference between this and
+ * pmdlg.cpp.  PM parses its rows -- trims trailing spaces and asterisks, then looks
+ * the name up -- so a provider genuinely named "staging *" is indistinguishable from
+ * the marker, and the lookup can answer for a different provider than the row.
+ * Comparing whole strings cannot make that mistake: "staging *" and "staging * *" are
+ * different strings, which is what they are as names.  What it cannot tell apart is
+ * two providers with the same name -- and no reading of the display could, that being
+ * a store the application let collide rather than a front losing track. */
+static int providerIndexForRow( HWND dlg, int row )
+{
+    char shown[ 96 ], expected[ 96 ];
+    const HWND list = GetDlgItem( dlg, IDC_PROV_LIST );
+
+    if( list == 0 || row < 0 || row >= pmProvCount() )
+        return -1;
+    providerRowText( list, row, shown, (int) sizeof( shown ) );
+    providerRowFor( row, expected, (int) sizeof( expected ) );
+    if( strcmp( shown, expected ) == 0 )
+        return row;
+    winuiLog( "dialog: providers row %d says [%s], this front paints [%s] there:"
+              " the list and the store disagree, refusing to act on the row\n",
+              row, shown, expected );
+    return -1;
+}
+
+/* The models of the provider being edited, with the chosen one highlighted and marked
+ * as already applied -- the mark is what keeps the selection-change handler from
+ * picking it back, which is the same job gProvModelRow does in pmdlg.cpp. */
+static void providersFillModels( HWND dlg, const char *chosen )
+{
+    const HWND list = GetDlgItem( dlg, IDC_PROV_MODELS );
+    WCHAR wide[ 160 ];
+    char row[ 140 ];
+    const int count = pmProvModelCount( gProvEditing );
+    int m;
+
+    gProvModelRow = -1;
+    if( list == 0 )
+        return;
+
+    SendMessage( list, LB_RESETCONTENT, 0, 0 );
+    for( m = 0; m < count; ++m )
+        {
+        winuiTextToWide( pmProvModelName( gProvEditing, m ), wide,
+                         (int) ( sizeof( wide ) / sizeof( wide[ 0 ] ) ) );
+        SendMessageW( list, LB_ADDSTRING, 0, (LPARAM) wide );
+        }
+
+    if( chosen != 0 && chosen[ 0 ] != '\0' )
+        {
+        for( m = 0; m < count; ++m )
+            {
+            providerRowText( list, m, row, (int) sizeof( row ) );
+            if( strcmp( row, chosen ) == 0 )
+                {
+                SendMessage( list, LB_SETCURSEL, (WPARAM) m, 0 );
+                gProvModelRow = m;
+                break;
+                }
+            }
+        }
+
+    winuiLog( "dialog: providers models, %d row(s), chosen [%s], selected row %d\n",
+              count, chosen != 0 ? chosen : "", gProvModelRow );
+}
+
+/* store -> fields, checkbox and model list */
+static void providersFillFields( HWND dlg )
+{
+    PmProvider p;
+
+    pmProvGet( gProvEditing, &p );
+    setControlText( dlg, IDC_PROV_NAME, p.name );
+    setControlText( dlg, IDC_PROV_URL, p.baseUrl );
+    setControlText( dlg, IDC_PROV_KEY, p.apiKey );
+    setControlText( dlg, IDC_PROV_MODEL, p.model );
+    setControlText( dlg, IDC_PROV_TEMP, p.temperature );
+    CheckDlgButton( dlg, IDC_PROV_RESEND,
+                    p.resendThinking ? BST_CHECKED : BST_UNCHECKED );
+    providersFillModels( dlg, p.model );
+}
+
+/* store -> the providers list, with the edited one selected and in view */
+static void providersFillList( HWND dlg )
+{
+    const HWND list = GetDlgItem( dlg, IDC_PROV_LIST );
+    WCHAR wide[ 160 ];
+    char row[ 128 ];
+    const int count = pmProvCount();
+    const int active = pmProvActive();
+    int i;
+
+    if( list == 0 )
+        return;
+
+    SendMessage( list, LB_RESETCONTENT, 0, 0 );
+    for( i = 0; i < count; ++i )
+        {
+        providerRowFor( i, row, (int) sizeof( row ) );
+        winuiTextToWide( row, wide, (int) ( sizeof( wide ) / sizeof( wide[ 0 ] ) ) );
+        SendMessageW( list, LB_ADDSTRING, 0, (LPARAM) wide );
+        }
+
+    gProvRow = (gProvEditing >= 0 && gProvEditing < count) ? gProvEditing : -1;
+    if( gProvRow >= 0 )
+        {
+        SendMessage( list, LB_SETCURSEL, (WPARAM) gProvRow, 0 );
+        SendMessage( list, LB_SETTOPINDEX, (WPARAM) gProvRow, 0 );
+        }
+    winuiLog( "dialog: providers list, %d provider(s), active %d, editing %d\n",
+              count, active, gProvEditing );
+}
+
+/* fields, checkbox -> store, in memory.  pmProvSave() is what writes the settings
+ * file, and this is called before the store changes shape (New, Make active) exactly
+ * as the tvision path commits before it switches, so that an edit in progress is not
+ * silently attributed to the provider that was edited before it. */
+static void providersCommit( HWND dlg )
+{
+    PmProvider p;
+
+    memset( &p, 0, sizeof( p ) );
+    getControlText( dlg, IDC_PROV_NAME, p.name, (int) sizeof( p.name ) );
+    getControlText( dlg, IDC_PROV_URL, p.baseUrl, (int) sizeof( p.baseUrl ) );
+    getControlText( dlg, IDC_PROV_KEY, p.apiKey, (int) sizeof( p.apiKey ) );
+    getControlText( dlg, IDC_PROV_MODEL, p.model, (int) sizeof( p.model ) );
+    getControlText( dlg, IDC_PROV_TEMP, p.temperature, (int) sizeof( p.temperature ) );
+    p.resendThinking = IsDlgButtonChecked( dlg, IDC_PROV_RESEND ) == BST_CHECKED
+                           ? 1 : 0;
+    pmProvSet( gProvEditing, &p );
+}
+
+static BOOL CALLBACK providersProc( HWND hDlg, UINT msg, WPARAM wParam,
+                                    LPARAM lParam )
+{
+    (void) lParam;
+
+    switch( msg )
+        {
+    case WM_INITDIALOG:
+        gProvEditing = pmProvActive();
+        if( gProvEditing < 0 || gProvEditing >= pmProvCount() )
+            gProvEditing = 0;   /* an empty or out of range active index is not a
+                                 * provider to edit; the first one always is */
+        gProvRow = -1;
+        gProvModelRow = -1;
+        providersFillList( hDlg );
+        providersFillFields( hDlg );
+        /* The store's ceilings, put on the controls.  See the paragraph at the top of
+         * this section for why the number belongs on the edit and not on the way out. */
+        limitField( hDlg, IDC_PROV_NAME, 63, "name" );
+        limitField( hDlg, IDC_PROV_URL, 127, "url" );
+        limitField( hDlg, IDC_PROV_KEY, 63, "key" );
+        limitField( hDlg, IDC_PROV_MODEL, 127, "model" );
+        limitField( hDlg, IDC_PROV_TEMP, 15, "temp" );
+        gDlgShown = 1;      // on the screen: the wrapper answers this, not EndDialog
+        return TRUE;
+
+    case WM_COMMAND:
+        switch( LOWORD( wParam ) )
+            {
+        case IDC_PROV_LIST:
+            if( HIWORD( wParam ) == LBN_SELCHANGE )
+                {
+                const HWND list = GetDlgItem( hDlg, IDC_PROV_LIST );
+                const int sel = (int) SendMessage( list, LB_GETCURSEL, 0, 0 );
+
+                /* A row that has not moved moves nothing, which is what makes it safe
+                 * to answer every selection change: the dialog manager sends this for
+                 * the click that lands on the row already under the mouse too. */
+                if( sel == LB_ERR || sel < 0 || sel == gProvRow )
+                    return TRUE;
+                const int i = providerIndexForRow( hDlg, sel );
+                if( i < 0 )
+                    return TRUE;    /* already logged, and already refused */
+                providersCommit( hDlg );       // commit, then switch, field edits
+                gProvEditing = i;             // and all -- pmdlg.cpp's order
+                gProvRow = sel;
+                providersFillFields( hDlg );
+                {
+                char text[ 128 ];
+                sprintf( text, "Editing %s", pmProvName( i ) );
+                providersStatus( hDlg, text );
+                }
+                return TRUE;
+                }
+            return FALSE;
+
+        case IDC_PROV_MODELS:
+            if( HIWORD( wParam ) == LBN_SELCHANGE )
+                {
+                const HWND list = GetDlgItem( hDlg, IDC_PROV_MODELS );
+                const int sel = (int) SendMessage( list, LB_GETCURSEL, 0, 0 );
+                char model[ 140 ];
+
+                if( sel == LB_ERR || sel < 0 || sel == gProvModelRow )
+                    return TRUE;
+                providerRowText( list, sel, model, (int) sizeof( model ) );
+                if( model[ 0 ] == '\0' )
+                    return TRUE;
+                /* Picking a model saves: it is the act a person means when they click
+                 * one, and the tvision dialog and pmdlg.cpp both treat it that way. */
+                gProvModelRow = sel;
+                pmProvPickModel( gProvEditing, model );
+                setControlText( hDlg, IDC_PROV_MODEL, model );
+                {
+                char text[ 176 ];
+                sprintf( text, "Model: %s", model );
+                providersStatus( hDlg, text );
+                }
+                return TRUE;
+                }
+            return FALSE;
+
+        case IDC_PROV_NEW:
+            {
+            providersCommit( hDlg );
+            const int i = pmProvAdd();
+            if( i >= 0 )
+                {
+                gProvEditing = i;
+                providersFillList( hDlg );
+                providersFillFields( hDlg );
+                providersStatus( hDlg, "Created: set its URL and key." );
+                }
+            return TRUE;
+            }
+
+        case IDC_PROV_DELETE:
+            if( !pmProvDelete( gProvEditing ) )
+                {
+                /* The store's own refusal, said in its words: the last provider is
+                 * not deletable, and a dialog that vanished the last one would leave
+                 * the application with no provider to ask. */
+                providersStatus( hDlg, "Cannot delete the only provider." );
+                return TRUE;
+                }
+            gProvEditing = pmProvActive();
+            providersFillList( hDlg );
+            providersFillFields( hDlg );
+            providersStatus( hDlg, "Provider deleted." );
+            return TRUE;
+
+        case IDC_PROV_ACTIVE:
+            providersCommit( hDlg );
+            pmProvSetActive( gProvEditing );
+            providersFillList( hDlg );
+            {
+            char text[ 160 ];
+            sprintf( text, "Active provider: %s", pmProvName( gProvEditing ) );
+            providersStatus( hDlg, text );
+            }
+            return TRUE;
+
+        case IDC_PROV_REFRESH:
+            {
+            char url[ 140 ], key[ 80 ], model[ 140 ], err[ 200 ];
+            int n;
+
+            /* The url and key as they stand in the controls, uncommitted edits
+             * included -- pmdlg.cpp reads them the same way, for the reason at the top
+             * of this section. */
+            getControlText( hDlg, IDC_PROV_URL, url, (int) sizeof( url ) );
+            getControlText( hDlg, IDC_PROV_KEY, key, (int) sizeof( key ) );
+            getControlText( hDlg, IDC_PROV_MODEL, model, (int) sizeof( model ) );
+            n = pmProvRefresh( gProvEditing, url, key, model, err,
+                               (int) sizeof( err ) );
+            if( n < 0 )
+                {
+                providersStatus( hDlg, err );
+                return TRUE;
+                }
+            {
+            PmProvider p;
+            char text[ 40 ];
+
+            pmProvGet( gProvEditing, &p );
+            setControlText( hDlg, IDC_PROV_MODEL, p.model );
+            providersFillModels( hDlg, p.model );
+            sprintf( text, "%d model(s) loaded.", n );
+            providersStatus( hDlg, text );
+            }
+            return TRUE;
+            }
+
+        case IDOK:
+            providersCommit( hDlg );
+            pmProvSave();
+            winuiLog( "dialog: providers accepted, %d provider(s), last edited %d\n",
+                      pmProvCount(), gProvEditing );
+            EndDialog( hDlg, IDOK );
+            return TRUE;
+
+        case IDCANCEL:
+            /* The fields go back the way they came, as they do on both other fronts:
+             * everything that persisted already did so through a verb, and a verb
+             * pressed is not cancelled by refusing the rest. */
+            winuiLog( "dialog: providers closing, field edits dropped\n" );
+            EndDialog( hDlg, IDCANCEL );
+            return TRUE;
+            }
+        return FALSE;
+
+    case WM_CLOSE:
+        EndDialog( hDlg, IDCANCEL );
+        return TRUE;
+        }
+    return FALSE;
+}
+
+static int winProvidersDialog( void )
+{
+    /* A config with no providers is not a dialog, on this front or the PM one: 0 lets
+     * the application's tvision path answer, which is what the kit's nulls have always
+     * meant. */
+    if( pmProvCount() == 0 )
+        {
+        winuiLog( "dialog: providers declined, no providers\n" );
+        return 0;
+        }
+
+    if( winuiFrameWindow() == 0 )
+        {
+        winuiLog( "dialog: providers refused, no frame\n" );
+        return 0;
+        }
+
+    gDlgShown = 0;
+    winuiLog( "dialog: providers opening\n" );
+    const int answer = DialogBoxParamW( GetModuleHandle( 0 ),
+                                        MAKEINTRESOURCEW( DLG_PROVIDERS ),
+                                        winuiFrameWindow(),
+                                        (DLGPROC) providersProc, 0 );
+    winuiLog( "dialog: providers closed, answer %d\n", answer );
+
+    /* The verbs already saved what they saved; OK saved the fields.  Nothing is left
+     * to hand back, which is why this kit entry, unlike switch model, has no out
+     * parameter to fill. */
+    return gDlgShown;
+}
+
 /* ------------------------------------------------------------ the kit ----- */
 
 /* Null everywhere this front has not written a dialog: a caller tests the field,
@@ -1121,7 +1599,7 @@ static const PmDialogs kPmDialogs =
     &winSwitchModelDialog,  // switchModel
     &winSettingsDialog,     // settings
     &winPromptsDialog,      // prompts
-    0,                      // providers
+    &winProvidersDialog,    // providers
     &winUndoDialog,         // undo
     0,                      // sessions
     0,                      // status

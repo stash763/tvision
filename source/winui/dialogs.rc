@@ -179,3 +179,72 @@ BEGIN
     DEFPUSHBUTTON "OK", IDOK,                         140, 116, 60, 16
     PUSHBUTTON "Cancel", IDCANCEL,                    201, 116, 60, 16
 END
+
+/* Providers: the store's editor.  Same content and same division of when things
+   persist as tools/os2/atuipm.rc's 904 -- a list of providers, five fields, a
+   checkbox, a list of models and three verbs -- with the Win32 shape rather than
+   the PM one.
+
+   Two things in this template are measurements of the toolkit rather than choices
+   about appearance.
+
+   The edits carry limits set at run time (limitField in dialogs.cpp), because a
+   control that accepts more than the store can hold truncates on the way out: every
+   field writes back into a fixed char array in PmProvider -- 63, 127, 63, 127, 15 --
+   and a long URL the edit was happy to hold simply loses its tail in the copy, without
+   a word.  With the limit on the control, typing stops where the store stops, which the
+   person can see; and because a limit does not bound every way text enters an edit
+   (measured: SetWindowText put 140 characters into a field limited to 127), the copy
+   itself reports what it drops.  PM needed the same word for the same reason: its edits
+   default to 32 characters.
+
+   Neither list box sorts.  pmdlg.cpp has to sort out identity from the row's text --
+   it trims trailing spaces and asterisks off to recover the name, because PM's list
+   box sorts and a row number means nothing there -- and that trimming cannot tell a
+   provider genuinely named "staging *" from the active marker on some other row.  This
+   front leaves the rows in the store's order, so a row is its index; the row's text is
+   compared whole with the string this front paints at that index, as a check that the
+   list and the store still agree, and nothing is parsed out of the display.  Keeping
+   the rows unsorted is also what lets "the row you were on" survive a refill. */
+DLG_PROVIDERS DIALOG DISCARDABLE 0, 0, 300, 244
+STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "atui - Providers"
+FONT 8, "MS Sans Serif"
+BEGIN
+    LTEXT   "Pick a provider or a model to switch it now; OK saves the fields.",
+                -1,                7,   7, 286, 9
+    LISTBOX IDC_PROV_LIST,         7,  20, 190, 56,
+                            LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "New", IDC_PROV_NEW,             202, 20, 60, 15, WS_GROUP
+    PUSHBUTTON "Delete", IDC_PROV_DELETE,       202, 38, 60, 15
+    PUSHBUTTON "Make active", IDC_PROV_ACTIVE,  202, 56, 60, 15
+
+    LTEXT   "Name", -1,                          7,  84, 34, 9
+    EDITTEXT IDC_PROV_NAME,                     42,  82, 215, 12,
+                                                   ES_AUTOHSCROLL | WS_GROUP
+    LTEXT   "Url", -1,                             7, 100, 34, 9
+    EDITTEXT IDC_PROV_URL,                      42,  98, 215, 12,
+                                                   ES_AUTOHSCROLL
+    LTEXT   "Key", -1,                             7, 116, 34, 9
+    EDITTEXT IDC_PROV_KEY,                      42, 114, 215, 12,
+                                                   ES_AUTOHSCROLL
+    LTEXT   "Model", -1,                           7, 132, 34, 9
+    EDITTEXT IDC_PROV_MODEL,                    42, 130, 130, 12,
+                                                   ES_AUTOHSCROLL
+    LTEXT   "Temp", -1,                        180, 132, 26, 9
+    EDITTEXT IDC_PROV_TEMP,                    208, 130, 49, 12,
+                                                   ES_AUTOHSCROLL
+
+    AUTOCHECKBOX "Resend thinking in history", IDC_PROV_RESEND,
+                                                 10, 148, 200, 10, WS_TABSTOP
+
+    LTEXT   "Available models", -1,                7, 164, 110, 9
+    PUSHBUTTON "Refresh", IDC_PROV_REFRESH,      232, 162, 60, 15, WS_GROUP
+    LISTBOX IDC_PROV_MODELS,                     7, 176, 286, 30,
+                            LBS_NOTIFY | WS_BORDER | WS_VSCROLL | WS_TABSTOP
+
+    LTEXT   "", IDC_PROV_STATUS,                   7, 210, 286, 9,
+                                                   SS_ENDELLIPSIS
+    DEFPUSHBUTTON "OK", IDOK,                    160, 224, 60, 16, WS_GROUP
+    PUSHBUTTON "Cancel", IDCANCEL,               224, 224, 60, 16
+END
