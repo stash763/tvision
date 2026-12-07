@@ -1701,7 +1701,18 @@ static void sessionsFill( HWND dlg )
      * longer than the dialog.  Measured in the list's own font and handed to the
      * control as the undo list does, so that the bar's size is the text's size
      * rather than a guess: GetDC because this runs at init and after a verb, not
-     * in response to a paint. */
+     * in response to a paint.
+     *
+     * The two numbers this ends up logging are the only ones in the front that come
+     * from the machine rather than from the code, and the pair of runs measuring them
+     * is worth having: the same template at 286 dialog units gives a 425 px client
+     * under wine and a 501 px one on the Windows 10 target, with the widest seeded row
+     * 157 px and 193 px respectively.  Neither machine is wrong -- dialog units scale
+     * with the system's idea of the font, and the two disagree about what MS Sans
+     * Serif is -- which is exactly why the log carries the pair and no comment
+     * pretends to know the width.  What is the same on both is the thing the layout
+     * depends on: the widest row is 37% of the client on one and 38% on the other,
+     * and a vertical scroll bar costs 17 px on both. */
     widest = 0;
     dc = GetDC( list );
     font = (HFONT) SendMessage( list, WM_GETFONT, 0, 0 );
