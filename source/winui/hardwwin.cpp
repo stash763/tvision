@@ -67,7 +67,14 @@
  *     WM_MOUSEWHEEL: CreateCaret with a null bitmap is the documented solid
  *     block, and the wheel's message number is one the driver has to supply
  *     because these headers are older than the hardware (both measured as
- *     "undefined symbol" from the compiler).
+ *     "undefined symbol" from the compiler).  The things the status band needed
+ *     are all here -- WM_CTLCOLORSTATIC, SS_ENDELLIPSIS, DEFAULT_GUI_FONT,
+ *     COLOR_3DFACE -- and two facts about them are worth the same note: the
+ *     parent answers WM_CTLCOLORSTATIC for a child static, so the band's colors
+ *     are this file's to choose, and a child window takes the mouse messages
+ *     over its own pixels, which is what keeps a click on the band from arriving
+ *     in the grid as a click on the last row (both seen on the window rather
+ *     than read off documentation).
  *
  * Honest gaps, each saying so in the code rather than being silently absent: a
  * video-mode request is answered by the grid the window already has, and the
@@ -113,6 +120,13 @@ enum
     kCellHMin       = 4,
     kCellHMax       = 64,
 
+    /* The status band's sentence, in bytes: hardwspm.cpp's gStatusText is 256 and
+     * the kit's status() hands over one composed line: provider, model, the
+     * permission mode and the Ctrl-T hint, which fits with room.  Same number
+     * on both fronts on
+     * purpose: the same string arrives at either. */
+    kStatusMax      = 256,
+
     kRunMax         = 240,      // cells in one ExtTextOut: a longer run is drawn
                                 //   in pieces, which keeps the wide buffer small
     kKeyQueue       = 32,       // keystrokes held between the pump and the drain
@@ -157,6 +171,20 @@ static int                gCellH      = 15;
  * Anything that changes the size changes these two, in one place. */
 static ushort             gCols       = kDefCols;
 static ushort             gRows       = kDefRows;
+
+/* The status band: the kit's status() (src/tui/pmdialogs.h) along the floor of
+ * the window.  hardwspm.cpp's shape -- a window of its own under the grid, not a
+ * row inside it -- which is what gBandH is for: the band's pixels are taken off
+ * the client area before the grid is counted, so a band never costs a row of
+ * transcript and no part of the grid is ever hidden behind the band.  The text
+ * lives here rather than only in the window's title store, following
+ * hardwspm.cpp's reason: the paint and the kit both read this buffer, with no
+ * window-manager semantics in between. */
+static HWND               gStatusWnd  = 0;
+static int                gBandH      = 0;    // px the band owns; 0 until measured
+static HFONT              gUiFont     = 0;    // the band's font, not the cell's
+static HBRUSH             gBandBrush  = 0;    // the frame's own color, see WM_CTLCOLORSTATIC
+static char               gStatusText[ kStatusMax ] = "atui";
 
 /* The shadow: what the application last drew.  Two byte arrays, as on the OS/2
  * front, because that is the shape of a cell in video memory and it keeps a
@@ -236,9 +264,10 @@ static void openLog()
  * between them); a C++ name would work here, where the two objects are always
  * linked together, and does not buy anything the C name does not.
  *
- * Four at the time of writing: the log, the frame, the message trace below, and
- * winuiTextToWide, because the code page the front's text is in is one fact and it
- * should be spoken in one place. */
+ * What is on offer, at the time of writing: the log, the frame, the message
+ * trace, the two code-page conversions both ways, and winuiStatusKit -- the last
+ * one running the other way, a kit entry point this file implements for
+ * dialogs.cpp's table. */
 extern "C" void winuiLog( const char *fmt, ... )
 {
     va_list ap;
@@ -666,14 +695,140 @@ static void measureFont( HWND hWnd )
     gCellH = h;
 }
 
+/* The band's font, and how tall the band has to be to hold one line of it.
+ *
+ * DEFAULT_GUI_FONT rather than the cell font, because the band is not the grid:
+ * it is the sentence the window wears, and hardwspm.cpp's band is drawn in its
+ * toolkit's UI font at the height of its menu strip.  Measured rather than
+ * borrowed from Microsoft's documentation, for the reason the cell font is:
+ * 8x15 here and 8x13 under Wine was the whole lesson.  SM_CYMENU is logged
+ * alongside and not used -- it is the height PM's band takes (SV_CYMENU), and on
+ * the first run on a machine it is worth knowing whether the two agree.  The
+ * measurement is believed only within the cell's own limits, because a band of
+ * zero height is a status line nobody can read and one of a thousand pixels is
+ * not a band. */
+static void measureStatusBand( void )
+{
+    HDC dc = GetDC( 0 );
+    TEXTMETRIC tm;
+    HFONT old;
+    int h = 0;        // the measurement, kept as measured even when it is refused
+    int band;
+
+    gUiFont = (HFONT) GetStockObject( DEFAULT_GUI_FONT );
+    old = (HFONT) SelectObject( dc, gUiFont );
+    if( GetTextMetrics( dc, &tm ) != 0 )
+        h = tm.tmHeight;
+    SelectObject( dc, old );
+    ReleaseDC( 0, dc );
+
+    if( h < kCellHMin || h > kCellHMax )
+        {
+        winuiLog( "status: UI font %d high is not a band; using the cell's %d\n",
+                h, gCellH );
+        band = gCellH;
+        }
+    else
+        band = h;
+    gBandH = band;
+    winuiLog( "status: band %d px (UI font %d high, menu strip %d)\n",
+            gBandH, h, (int) GetSystemMetrics( SM_CYMENU ) );
+}
+
+/* The band's text, from this front's code page into the window.  Everything the
+ * band shows has been through winuiTextToWide for the reason in that function:
+ * the application writes CP437 and a SetWindowTextA would have the window
+ * manager read it as the ANSI page. */
+static void showStatusText( void )
+{
+    WCHAR wide[ kStatusMax * 2 ];
+    int n;
+
+    if( gStatusWnd == 0 )
+        return;
+    n = winuiTextToWide( gStatusText, wide, (int) (sizeof wide / sizeof wide[0]) - 1 );
+    if( n < 0 )
+        return;
+    wide[ n ] = 0;
+    if( SetWindowTextW( gStatusWnd, wide ) == 0 )
+        winuiLog( "status: SetWindowTextW failed, error %lu\n",
+                (unsigned long) GetLastError() );
+}
+
+/* Where the band goes: the client's whole width, docked to its bottom edge.
+ * hardwspm.cpp's shape: the frame gives the status strip its height and the
+ * client area the rest, so the grid's leftover pixels -- the strip below the
+ * last row when the height is not a whole number of cells -- fall between the
+ * grid and the band rather than under the band, where they read as part of the
+ * window's frame.  Measured the other way first, flush under the last row, and
+ * the 2 px of a 760x418 client showed as a dark line under the strip. */
+static void positionStatusBand( LONG clientW, LONG clientH )
+{
+    static LONG gBandY = -1;      // the last place it was put, for the log alone
+
+    if( gStatusWnd == 0 )
+        return;
+    if( MoveWindow( gStatusWnd, 0, clientH - gBandH, clientW, (LONG) gBandH, True ) == 0 )
+        {
+        winuiLog( "status: MoveWindow failed, error %lu\n",
+                (unsigned long) GetLastError() );
+        return;
+        }
+    if( clientH - gBandH != gBandY )
+        {
+        gBandY = clientH - gBandH;
+        winuiLog( "status: band docked at y=%ld, %d px, %ld wide\n",
+                gBandY, gBandH, (long) clientW );
+        }
+}
+
+/* The band itself: a static, a child of the frame, outside the grid.
+ * SS_ENDELLIPSIS because the composed line is longer than a narrow window and
+ * cutting it with an ellipsis is what a status bar does; the whole sentence is
+ * in the log either way, which is where a measurement of it comes from. */
+static void makeStatusBand( HWND parent )
+{
+    gStatusWnd = CreateWindowExW( 0, L"STATIC", 0,
+                                  WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS,
+                                  0, 0, 0, 0, parent, 0, gInstance, 0 );
+    if( gStatusWnd == 0 )
+        {
+        winuiLog( "status: no band, error %lu: the kit's words go to the log only\n",
+                (unsigned long) GetLastError() );
+        return;
+        }
+    gBandBrush = CreateSolidBrush( GetSysColor( COLOR_3DFACE ) );
+    SendMessageW( gStatusWnd, WM_SETFONT, (WPARAM) gUiFont, TRUE );
+    showStatusText();
+}
+
+/* The kit's status(), declared for dialogs.cpp's table the way
+ * hardwspm.cpp's pmStatusKit is declared for pmdlg.cpp's: replace the whole
+ * line, and the band shows the new one.  Logged as well as shown, because the
+ * band cuts what does not fit and a measurement of what the application said
+ * cannot be taken from a cut-off string. */
+extern "C" void winuiStatusKit( const char *text )
+{
+    if( text == 0 )
+        return;
+    strncpy( gStatusText, text, kStatusMax - 1 );
+    gStatusText[ kStatusMax - 1 ] = 0;
+    winuiLog( "status: [%s]\n", gStatusText );
+    showStatusText();
+}
+
 /* How many whole cells a client area of w by h covers, with the limits applied.
  * Split out of measureGrid so a caller can ask what a size would mean before
  * deciding to commit to it -- which is what applyClientSize does before it moves
- * the grid, reallocates the shadow and tells the application. */
+ * the grid, reallocates the shadow and tells the application.
+ *
+ * The band comes off the height first: the rows are what is left after it, so a
+ * window that grows by the height of one row either gains a row of transcript or
+ * stays the same, and never has its last row hidden. */
 static void gridFor( int w, int h, ushort *cols, ushort *rows )
 {
     int c = w / gCellW;
-    int r = h / gCellH;
+    int r = ( h - gBandH ) / gCellH;
 
     if( c < kMinCols )
         c = kMinCols;
@@ -821,9 +976,25 @@ static void queueKey( const TEvent &event )
     ++gKeysIn;
 }
 
+/* The one funnel every mouse event goes through, and so the one place the
+ * grid's edge is enforced.  hardwspm.cpp clamps each event into the grid
+ * before queuing it; this front did not, which showed in the harness as
+ * "the wheel at row 26" on a 25-row window: the bottom strip of pixels below
+ * the last row, and every pixel of the extra band or entry field once those
+ * exist, are inside the client area and outside the grid, and a view can only
+ * be sat on by a cell. */
 static void queueMouse( int x, int y, uchar buttons, ushort flags, uchar wheel,
                         ushort state )
 {
+    if( x < 0 )
+        x = 0;
+    if( y < 0 )
+        y = 0;
+    if( gCols != 0 && x >= (int) gCols )
+        x = (int) gCols - 1;
+    if( gRows != 0 && y >= (int) gRows )
+        y = (int) gRows - 1;
+
     if( gMouseCount == kMouseQueue )
         {
         /* A plain move is the least interesting thing in the queue, so a full
@@ -992,7 +1163,12 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
         frameW = frame.right - frame.left;
         frameH = frame.bottom - frame.top;
         mmi->ptMinTrackSize.x = (LONG) kMinCols * gCellW + frameW;
-        mmi->ptMinTrackSize.y = (LONG) kMinRows * gCellH + frameH;
+        /* The band is part of "too small" for the same reason it is part of the
+         * grid's height: the client area has to hold kMinRows rows *and* the
+         * sentence under them.  Leaving it out would let the window manager
+         * resize to a client area where gridFor clamps the rows up and the band
+         * covers the last row -- two definitions of the minimum again. */
+        mmi->ptMinTrackSize.y = (LONG) kMinRows * gCellH + gBandH + frameH;
         mmi->ptMaxTrackSize.x = (LONG) kMaxCols * gCellW + frameW;
         mmi->ptMaxTrackSize.y = (LONG) kMaxRows * gCellH + frameH;
         return 0;
@@ -1012,8 +1188,25 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
 
             GetClientRect( hWnd, &rc );
             applyClientSize( rc.right - rc.left, rc.bottom - rc.top );
+            /* Outside applyClientSize, because that one returns early when the
+             * grid has not changed -- and a window that gets wider without
+             * gaining a row still has a band to stretch. */
+            positionStatusBand( rc.right - rc.left, rc.bottom - rc.top );
             }
         return 0;
+
+    case WM_CTLCOLORSTATIC:
+        /* The band wears the frame's colors: an OS/2 status strip wears
+         * SYSCLR_MENU with black text, and hardwspm.cpp's paint records why the
+         * theme's own background next to the frame "visibly fails to match".
+         * COLOR_3DFACE is that color's Windows name. */
+        if( gStatusWnd != 0 && gBandBrush != 0 && (HWND) lParam == gStatusWnd )
+            {
+            SetTextColor( (HDC) wParam, RGB( 0, 0, 0 ) );
+            SetBkColor( (HDC) wParam, GetSysColor( COLOR_3DFACE ) );
+            return (LRESULT) gBandBrush;
+            }
+        return DefWindowProc( hWnd, msg, wParam, lParam );
 
     case WM_SETFOCUS:
         gFocused = True;
@@ -1106,6 +1299,7 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
         gClosed = True;
         gClosedMs = GetTickCount();
         gCaretMade = False;      // the caret died with the window
+        gStatusWnd = 0;          // and the band with it: it was a child
         if( gWin == hWnd )
             gWin = 0;
         gWinUp = False;
@@ -1190,6 +1384,11 @@ THardwareInfo::THardwareInfo() noexcept
      * depend on which DC it is read from. */
     measureFont( 0 );
     applyEnvGrid();
+    /* The band's height is known before the window exists, so that the client
+     * area asked for is the grid *plus* the band: a band created after the
+     * window would either steal the last row or hang off the bottom, and the
+     * first thing the application would see is a screen one row short. */
+    measureStatusBand();
 
     memset( &wc, 0, sizeof wc );
     /* CS_HREDRAW | CS_VREDRAW: until a resize changes the grid, every pixel of
@@ -1217,16 +1416,16 @@ THardwareInfo::THardwareInfo() noexcept
         }
 
     /* A title bar, a border and a close box, sized so that the client area is
-     * the grid the environment asked for. */
+     * the grid the environment asked for plus the strip under it. */
     want.left = 0;
     want.top = 0;
     want.right = (LONG) gCols * gCellW;
-    want.bottom = (LONG) gRows * gCellH;
+    want.bottom = (LONG) gRows * gCellH + gBandH;
     AdjustWindowRect( &want, style, FALSE );
-    winuiLog( "asking for %ldx%ld client (%ldx%ld window) for a %dx%d grid\n",
-            (long) (gCols * gCellW), (long) (gRows * gCellH),
+    winuiLog( "asking for %ldx%ld client (%ldx%ld window) for a %dx%d grid and a %d px band\n",
+            (long) (gCols * gCellW), (long) (gRows * gCellH + gBandH),
             (long) (want.right - want.left), (long) (want.bottom - want.top),
-            (int) gCols, (int) gRows );
+            (int) gCols, (int) gRows, gBandH );
 
     gWin = CreateWindow( "atui", "atui", style,
                          CW_USEDEFAULT, CW_USEDEFAULT,
@@ -1243,6 +1442,12 @@ THardwareInfo::THardwareInfo() noexcept
      * for, and the honest grid is the one that fits what exists.  The log line
      * says both, because "it is 80x25" is only worth anything next to the
      * request it is or is not the answer to. */
+    /* The band first, then the grid it sits under: gBandH is what gridFor takes
+     * off the client area, so creating the band here is what makes the grid below
+     * the same grid the window is wearing.  A failure is not fatal -- the kit's
+     * status() then has nowhere to go but the log, which is what a front without
+     * a status area has always done. */
+    makeStatusBand( gWin );
     measureGrid( gWin );
     if( !ensureShadow() )
         winuiLog( "no shadow for a %dx%d grid: nothing can be drawn\n",
@@ -1272,6 +1477,7 @@ THardwareInfo::THardwareInfo() noexcept
     if( gWinUp )
         pmDialogsInstall();
     GetClientRect( gWin, &want );
+    positionStatusBand( want.right - want.left, want.bottom - want.top );
     winuiLog( "window: grid %dx%d cells of %dx%d, client %ldx%ld\n",
             (int) gCols, (int) gRows, gCellW, gCellH,
             (long) (want.right - want.left), (long) (want.bottom - want.top) );
@@ -1288,6 +1494,11 @@ THardwareInfo::~THardwareInfo()
         gWin = 0;
         }
     UnregisterClass( "atui", gInstance );
+    if( gBandBrush != 0 )
+        {
+        DeleteObject( gBandBrush );     // the band's color, not a stock object
+        gBandBrush = 0;
+        }
     if( gLog != 0 )
         {
         fclose( gLog );

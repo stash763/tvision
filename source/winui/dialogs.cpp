@@ -81,13 +81,15 @@
 #include "tui/pmdialogs.h"
 #include "dlgres.h"         // the control numbers dialogs.rc builds the template with
 
-/* The driver's two offers: the frame to own a dialog, and the one log to say so
- * in.  See hardwwin.cpp, where both are defined. */
+/* The driver's offers: the frame to own a dialog, the one log to say so in, and
+ * the status band the kit's status() writes to.  See hardwwin.cpp, where all of
+ * them are defined. */
 extern "C" HWND winuiFrameWindow( void );
 extern "C" void winuiLog( const char *fmt, ... );
 extern "C" void winuiTraceFrameMessages( int on );
 extern "C" int  winuiTextToWide( const char *text, WCHAR *wide, int maxWide );
 extern "C" int  winuiWideToText( const WCHAR *wide, char *text, int maxBytes );
+extern "C" void winuiStatusKit( const char *text );
 
 /* ------------------------------------------------------------ about ------- */
 
@@ -1961,8 +1963,11 @@ static const PmDialogs kPmDialogs =
     &winProvidersDialog,    // providers
     &winUndoDialog,         // undo
     &winSessionsDialog,     // sessions
-    0,                      // status
-    0,                      // keysToPage
+    /* The band in hardwwin.cpp: the kit's one sentence along the floor of the
+     * window, which is what app.cpp's pushNativeStatus_ pushes when the front is
+     * windowed.  hardwspm.cpp's pmStatusKit is the same offer in PM's spelling. */
+    &winuiStatusKit,         // status
+    0,                       // keysToPage: the entry field that needs it is not built yet
 
     /* Null, and null is the right answer here rather than work not done: this front
      * has no native menu bar to keep in step.  hardwwin.cpp creates no menu (no
