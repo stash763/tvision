@@ -2150,14 +2150,22 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
          * One thing the burst itself taught, because it showed up as a hang
          * first: a scroll bar takes the mouse when its button goes down and runs
          * a message loop of its own until the button comes up.  The application
-         * is not in its event loop while that lasts -- measured, 1.2 s of held
-         * trough produced 25 page-downs with not one wait beat between them and
-         * the driver's next sync line only after the release.  So a page step
-         * here goes straight from the control into the transcript, past the
-         * application's own turn at the keyboard, and a wheel event queued by an
-         * arrow waits in the queue until the hand lets go.  That is the platform's
-         * arrangement, not this driver's; writing it down because the alternative
-         * is reading it as a frozen application the next time it shows up. */
+         * is not in its event loop while that lasts.  The measurement is the
+         * driver's own beat counter, printed every 64th wait: beats arrive one
+         * per 1.3 s through the run-up (#320, #384, #448, #512, #576, #640), then
+         * a held trough gives 39 page-downs and ENDSCROLL with no wait line at
+         * all, and #704 follows the release.  Two seconds of nothing after that
+         * is one line, which is what two seconds of nothing looks like.  So a
+         * page step here goes straight from the control into the transcript, past
+         * the application's own turn at the keyboard, and a wheel event queued by
+         * an arrow waits in the queue until the hand lets go.  Wine, holding the
+         * button with posted messages; on the box a posted press repeats not at
+         * all, which is a limit of the tool rather than of the platform.  That is
+         * the platform's arrangement, not this driver's; writing it down because
+         * the alternative is reading it as a frozen application the next time it
+         * shows up, and because the first version of this claim rested on a
+         * 512-beat log period that could not have distinguished a stall from an
+         * idle application at all. */
         {
         const int code = (int) LOWORD( wParam );
         const int posW = (int) (short) HIWORD( wParam );
@@ -2925,7 +2933,15 @@ void THardwareInfo::waitForEvents( int timeoutMs ) noexcept
     unsigned long deadline = 0;
 
     ++gWaits;
-    if( gWaits <= 5 || gWaits % 512 == 0 )
+    /* The first five and then every 64th beat.  Sixty-four because of what this
+     * line has to be able to answer: a scroll bar whose button is held runs a
+     * message loop of its own, and the only way to see that the application is
+     * not in *its* loop during a hold is to be able to count beats inside the
+     * hold.  A hold is about a second, a beat is the poll timeout (20 ms
+     * measured), so a stall is fifty-odd beats -- and at a period of 512 the
+     * absence of a line said nothing at all, which is how a claim about a stall
+     * got written here on weaker evidence than it looked like it had. */
+    if( gWaits <= 5 || gWaits % 64 == 0 )
         winuiLog( "wait #%ld t=%d dirty=%lu keys=%d mouse=%d\n", gWaits, timeoutMs,
                 gDirtyCount, gKeyCount, gMouseCount );
 
