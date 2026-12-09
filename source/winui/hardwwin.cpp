@@ -1265,23 +1265,31 @@ static int entryLineCount_( void )
 
 /* The rectangle the control lays its text out in, when it can be believed.
 
-   EM_GETRECT is the documented source and the measured one: it filled in a
-   correct rectangle at every size tried and returned FALSE doing it, under this
-   SDK and this Wine, on every call the probe made (tools/bcc/probe_entry_rect.cpp
-   again: "EM_GETRECT -> 0 error 0; rect 1,1-375,40").  A return code that lies
-   cannot be the test, and a rectangle that is not a rectangle cannot be used --
-   so the rect is what is examined: non-empty, and inside the client area.  That
-   test also gives the documented single-line answer its correct meaning, because
-   a single-line EDIT returns an empty rectangle and an empty rectangle is not
-   one to lay text out in. */
+   EM_GETRECT is the documented source and the measured one, and the measuring
+   turned up a difference between the two hosts that is the whole reason the test
+   is shaped like this.  Under Wine the call fills in a correct rectangle at every
+   size tried and returns FALSE doing it, on every call the probe made
+   (tools/bcc/probe_entry_rect.cpp: "EM_GETRECT -> 0 error 0; rect 1,1-375,40").
+   On the Windows 10 box it was the other way round: the first target run of this
+   field logged "no credible formatting rectangle" there, because that build asked
+   whether the call had *failed* and real Windows answered that it had not.  A
+   return code that is FALSE while the rectangle is right on one host and TRUE
+   while it is right on the other carries no information this can use, so the
+   rectangle is what is examined and the return code is not looked at: non-empty,
+   and inside the client area.
+
+   That test also gives the documented single-line answer its correct meaning,
+   because a single-line EDIT hands back an empty rectangle, and an empty
+   rectangle is not one to lay text out in. */
 static Boolean credibleRect_( RECT *fr )
 {
     RECT cr;
 
     fr->left = fr->top = fr->right = fr->bottom = 0;
-    if( gEntryWnd == 0 || SendMessage( gEntryWnd, EM_GETRECT, 0,
-                                       (LPARAM) fr ) != 0
-        || GetClientRect( gEntryWnd, &cr ) == 0 )
+    if( gEntryWnd == 0 )
+        return False;
+    SendMessage( gEntryWnd, EM_GETRECT, 0, (LPARAM) fr );
+    if( GetClientRect( gEntryWnd, &cr ) == 0 )
         return False;
     if( fr->left < 0 || fr->top < 0 || fr->right <= fr->left
         || fr->bottom <= fr->top )
