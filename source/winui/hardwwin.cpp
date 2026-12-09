@@ -242,6 +242,29 @@ static int                gEntryCountLogs = 0;    // the count's own log budget
 static int                gEntryCounting  = 0;    // the recount's own re-entry guard
 static int                gEntryRefusals  = 0;
 
+/* The transcript's vertical bar, the window's third child.
+ *
+ * hardwspm.cpp's shape (its gSbar, gSbW and gVsbLogs, lines 306-308), in Win32
+ * spellings: a scroll bar along the right edge of the page, the window asked for
+ * wider by the bar's width so the grid keeps every column it was promised, and
+ * gSbW is the number gridFor takes off the width so the bar's column is never
+ * counted as half a character.  The bar belongs to the application's transcript,
+ * not to the window: what it shows is pulled across pmTranscriptExtent and what
+ * it does goes out through pmTranscriptJump and the two doors the entry field
+ * already uses for PgUp and the wheel.  The driver keeps no line count of its
+ * own -- a second idea of where the page is would be the thing that drifts. */
+static HWND               gSbar       = 0;
+static int                gSbW        = 0;        // px the bar owns; 0 until asked
+static int                gSbSyncs    = 0;        // the sync log's budget
+static int                gSbVsbLogs  = 0;        // ... and the bar's own voice
+/* How deep this driver is inside its own WM_VSCROLL handling.  The handler
+ * answers by calling into the application -- a page step, a jump -- and if the
+ * application ever pumps a message on the way, that message can be another
+ * WM_VSCROLL and this handler becomes recursive without anyone deciding it
+ * should.  A bar held down sends its code twenty times a second, which is how
+ * that would be found in the wild; the counter is how it is found here. */
+static int                gSbDepth    = 0;
+
 /* The shadow: what the application last drew.  Two byte arrays, as on the OS/2
  * front, because that is the shape of a cell in video memory and it keeps a
  * paint from unpacking a 16-bit cell per pixel. */
@@ -891,10 +914,17 @@ extern "C" void winuiStatusKit( const char *text )
  * after them, and a window that grows by the height of one row either gains a
  * row of transcript or stays the same, and never has its last row hidden
  * behind the chrome.  The same arithmetic as PM's, read at its line 1204:
- * `rows = (ch - gEntryH - gStatusH) / gCellPxH`. */
+ * `rows = (ch - gEntryH - gStatusH) / gCellPxH`.
+ *
+ * The width loses the bar's column, which is PM's line 1203 (`cols = (cw -
+ * gSbW) / gCellPxW`) and the reason the window is created wider than the grid:
+ * the page keeps its 80 columns and the bar sits in pixels that were never a
+ * character's.  Taking the width off without widening the window would make a
+ * scrollbar cost a column of text, which is the mistake in the other direction
+ * and just as visible. */
 static void gridFor( int w, int h, ushort *cols, ushort *rows )
 {
-    int c = w / gCellW;
+    int c = ( w - gSbW ) / gCellW;
     int r = ( h - gBandH - gEntryH ) / gCellH;
 
     if( c < kMinCols )
@@ -1745,6 +1775,217 @@ static void makeEntryField( HWND parent )
         }
 }
 
+//
+// The transcript's bar.
+//
+
+/* The two questions the application answers about its transcript, named again
+ * here the way hardwspm.cpp names them (its line 414) -- the kit's header
+ * declares the entry field's asks and not these, and a driver that re-declares
+ * a C symbol has to get the signature right in both trees, which is why the
+ * pair sits in one extern block in each driver next to the only code that uses
+ * it.  total is how many lines there are, view how many of them the page shows,
+ * pos which one is at the top; pmTranscriptJump puts a line at the top and, as
+ * the app's own comment says (src/tui/app.cpp:940), keeps "follow the bottom"
+ * honest: the thumb at the end is the stream's end. */
+extern "C" {
+void pmTranscriptExtent( int *total, int *view, int *pos );
+void pmTranscriptJump( int line );
+}
+
+/* The bar's width, asked of the system the way PM asks SV_CXVSCROLL
+ * (hardwspm.cpp:3364, with the same `< 0 means nothing to reserve'').  Zero is
+ * a possible answer and it means the bar is not made at all: a bar with no
+ * pixels reserved for it is a bar drawn on top of the last column of text, and
+ * the grid would lose a column without any line of the log saying where it went. */
+static void measureBarWidth( void )
+{
+    const int w = GetSystemMetrics( SM_CXVSCROLL );
+
+    gSbW = w > 0 ? w : 0;
+}
+
+static void makeScrollBar( HWND parent )
+{
+    if( gSbW == 0 )
+        {
+        winuiLog( "scrollbar: the system has no bar width: the transcript has no bar\n" );
+        return;
+        }
+    /* A child of the frame, docked by hand, rather than the frame's own
+     * WS_VSCROLL.  The style is the shorter way to ask for a bar and it is the
+     * wrong shape here twice over: it gives the bar the whole client height --
+     * including the pixels the entry field and the band own -- and it takes the
+     * width off the client area by itself, which would make the bar cost a
+     * column of transcript instead of the window paying for it.
+     *
+     * SBS_VERT is the only style it wears, and that absence is worth as much as
+     * the presence: hardwspm.cpp creates its bar `WS_VISIBLE | SBS_VERT |
+     * SBS_AUTOTRACK` (its line 3367), and there is no Win32 name for the last
+     * of those three.  Not because BC5's headers are behind -- they are, they
+     * have no WM_MOUSEWHEEL either -- but because a Win32 scroll bar control
+     * sends SB_THUMBTRACK repeatedly during a drag with nothing to enable: the
+     * behaviour PM asks a style bit for is the behaviour Win32 gives by default,
+     * which is why the style is in no Win32 header at all (measured here: BC5's
+     * winuser.h and mingw-w64's, both without it, and WM_VSCROLL's own
+     * documentation says "sent repeatedly until the user releases the mouse
+     * button").  Inventing a number for it would have set WS_CLIPCHILDREN and
+     * been a story nobody could check.  What a drag really says is measured
+     * instead: tools/bcc/entrydrive.cpp's `bardown/barmove/barup` drive the
+     * thumb with the bar's own mouse messages, and the driver logs every code it
+     * is sent in reply. */
+    gSbar = CreateWindowExW( 0, L"SCROLLBAR", 0,
+                             WS_CHILD | WS_VISIBLE | SBS_VERT,
+                             0, 0, 0, 0, parent, 0, gInstance, 0 );
+    if( gSbar == 0 )
+        {
+        winuiLog( "scrollbar: none, error %lu: the wheel still works, the bar does not\n",
+                (unsigned long) GetLastError() );
+        /* The width that was reserved for a bar that does not exist goes back
+         * the way it came: the window was made gSbW wider than the grid at the
+         * request above, and leaving it would hand the grid two columns of
+         * pixels it was never planned for -- 82 columns in a window sized for 80
+         * and a bar, with the last half a cell wide. */
+        if( gSbW > 0 && parent != 0 )
+            {
+            RECT wr;
+
+            if( GetWindowRect( parent, &wr ) != 0 )
+                SetWindowPos( parent, 0, 0, 0, ( wr.right - wr.left ) - gSbW,
+                              wr.bottom - wr.top,
+                              SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE );
+            }
+        gSbW = 0;    // gridFor stops reserving pixels for a bar that does not exist
+        }
+}
+
+/* The bar beside the page and nowhere else: from the top of the window down to
+ * where the entry field starts.  The width is the client's right edge because
+ * gridFor already took gSbW out of the columns, so the last column of cells and
+ * the bar cannot overlap -- the same two facts PM holds at its 2592, where the
+ * bar is moved to `gClientW - ...` beside a page of `cols * gCellPxW`. */
+static void positionScrollBar( LONG clientW, LONG clientH )
+{
+    static Boolean sPlaced = False;
+    LONG h;
+
+    if( gSbar == 0 )
+        return;
+    h = clientH - gBandH - gEntryH;
+    if( h < 0 )
+        h = 0;
+    if( MoveWindow( gSbar, clientW - gSbW, 0, gSbW, h, True ) == 0 )
+        {
+        winuiLog( "scrollbar: MoveWindow failed, error %lu\n",
+                (unsigned long) GetLastError() );
+        return;
+        }
+    if( !sPlaced )
+        {
+        sPlaced = True;
+        winuiLog( "scrollbar: %d px wide (SM_CXVSCROLL), docked at x=%ld, %ld px high, right of the grid\n",
+                gSbW, (long) ( clientW - gSbW ), (long) h );
+        }
+}
+
+/* Tell the bar what the transcript is.
+ *
+ * PM's pmSyncScrollBar (its line 795) is the pattern and the guard is PM's
+ * reason: a bar told the same thing twenty times a second is a bar redrawing
+ * twenty times, so the triple is compared before anything is sent.
+ *
+ * Win32 needs none of the arithmetic PM does for the same job.  Its
+ * SBM_SETSCROLLBAR takes shorts, which is why PM scales everything above 32767
+ * lines and shifts the position into a 1-based range (its 815-831);
+ * SBM_SETSCROLLINFO takes ints and is 0-based, so the whole scaling branch is
+ * absent here and the numbers below are the transcript's own.  That is the one
+ * place the two fronts' bars are knowingly not the same code, and it is a
+ * difference the platform makes, not a decision to keep.
+ *
+ * When everything fits, PM sets the thumb to (0,0) over an empty range; here the
+ * range is 0..0 with no page and SIF_DISABLENOSCROLL, because a child scroll bar
+ * with a range smaller than its page is what a Win32 bar calls "nothing to do",
+ * and whether it draws grey or draws a thumb full-height is asked of the host,
+ * not settled here.  What matters to the user is that the bar cannot move when
+ * there is nowhere to move, which is the range saying so. */
+static void syncScrollBar( void )
+{
+    static int sLastTotal = -1, sLastView = -1, sLastPos = -1;
+    SCROLLINFO si;
+    int total = 0, view = 1, pos = 0;
+
+    if( gSbar == 0 )
+        return;
+    pmTranscriptExtent( &total, &view, &pos );
+    if( total < 0 )
+        total = 0;
+    if( view < 1 )
+        view = 1;
+    if( pos < 0 )
+        pos = 0;
+    if( total == sLastTotal && view == sLastView && pos == sLastPos )
+        return;
+    sLastTotal = total;
+    sLastView  = view;
+    sLastPos   = pos;
+    if( gSbSyncs < 200 )
+        {
+        /* Two hundred rather than a dozen: a bar's whole job is a sequence of
+         * these numbers, and the interesting failures are drift and lag, which
+         * take more than a dozen samples to see.  The guard above, not the cap,
+         * is what keeps the log from growing at repaint speed. */
+        ++gSbSyncs;
+        /* The three numbers the application gave and the four the bar is being
+         * told, in one line: a bar that lies about the page is the failure this
+         * increment can have, and the only way to see it is to have both sides
+         * of the translation in the same breath. */
+        winuiLog( "scrollbar: total %d view %d pos %d -> range 0..%d page %d pos %d%s\n",
+                total, view, pos,
+                total > view ? total - 1 : 0,
+                total > view ? view : 0,
+                total > view ? pos : 0,
+                total > view ? "" : " (fits)" );
+        }
+
+    memset( &si, 0, sizeof si );
+    si.cbSize = sizeof( SCROLLINFO );
+    si.fMask  = SIF_RANGE | SIF_PAGE | SIF_POS;
+    if( total > view )
+        {
+        si.nMin = 0;
+        si.nMax = total - 1;
+        si.nPage = (UINT) view;
+        si.nPos = pos;
+        }
+    else
+        {
+        si.fMask |= SIF_DISABLENOSCROLL;
+        si.nMin = 0;
+        si.nMax = 0;
+        si.nPage = 0;
+        si.nPos = 0;
+        }
+    SendMessageW( gSbar, SBM_SETSCROLLINFO, TRUE, (LPARAM) &si );
+}
+
+/* One arrow-click of the bar, asked the way the wheel asks it.
+ *
+ * PM's mapping (hardwspm.cpp:2796: "line steps are wheel notches") is the whole
+ * reason: the arrow sends what a notch of the wheel sends, so the application's
+ * wheelLines setting scales it, and the wheel, the arrow and a page of the
+ * trough cannot grow into three different step sizes.
+ *
+ * The coordinates are the grid's first cell, and that is a fact about this
+ * front rather than a guess: with the windowed front the transcript is the whole
+ * desktop (src/tui/app.cpp's initDeskTop_, the `win` branch reserves no column
+ * and no bottom row), so every cell of the grid delivers a wheel to the
+ * transcript.  The direction is the only part of the event carrying a decision,
+ * and the bar belongs to the page it stands next to. */
+static void queueWheelStep( uchar direction )
+{
+    queueMouse( 0, 0, gButtons, 0, direction, 0 );
+}
+
 /* The kit's keysToPage, in the shape PM's answers (hardwspm.cpp:2962): the
  * entry field owns the keys on the main screen; while a tvision dialog runs,
  * its keys belong to the window the frame's own procedure answers for, or the
@@ -1821,16 +2062,19 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
         AdjustWindowRect( &frame, (DWORD) GetWindowLong( hWnd, GWL_STYLE ), FALSE );
         frameW = frame.right - frame.left;
         frameH = frame.bottom - frame.top;
-        mmi->ptMinTrackSize.x = (LONG) kMinCols * gCellW + frameW;
+        mmi->ptMinTrackSize.x = (LONG) kMinCols * gCellW + gSbW + frameW;
         /* Both strips are part of "too small" for the same reason they are part
          * of the grid's height: the client area has to hold kMinRows rows *and*
          * the sentence under them *and* the field to type the next message in.
          * Leaving either out would let the window manager resize to a client
          * area where gridFor clamps the rows up and the chrome covers the last
-         * row -- two definitions of the minimum again. */
+         * row -- two definitions of the minimum again.  The bar's column belongs
+         * to the width for the same reason: kMinCols is a number of columns the
+         * client area has to hold, and a minimum with no room for the bar is a
+         * minimum gridFor cannot reach, since the bar's pixels come off first. */
         mmi->ptMinTrackSize.y = (LONG) kMinRows * gCellH + gBandH + gEntryH
                                 + frameH;
-        mmi->ptMaxTrackSize.x = (LONG) kMaxCols * gCellW + frameW;
+        mmi->ptMaxTrackSize.x = (LONG) kMaxCols * gCellW + gSbW + frameW;
         /* The strip rides the maximum too: at the tallest the window goes, the
          * entry field must still be able to reach its cap, or "grow to N lines"
          * stops meaning anything for a user who maximises. */
@@ -1858,6 +2102,13 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
              * gaining a row still has a band to stretch. */
             positionStatusBand( rc.right - rc.left, rc.bottom - rc.top );
             positionEntry( rc.right - rc.left, rc.bottom - rc.top );
+            positionScrollBar( rc.right - rc.left, rc.bottom - rc.top );
+            /* The page's height is the bar's `view`, so a resize that gained or
+             * lost a row is a change of extent even when the transcript did not
+             * move.  The wait loop's sync would catch it a beat later; a dragged
+             * window paints between beats, and a thumb sized for the old row
+             * count is what the drag shows. */
+            syncScrollBar();
             /* A narrower window wraps the same text over more lines, so the
              * strip asks the question again -- the width the last count was
              * taken over is the number that changed, not the text.  It costs a
@@ -1866,6 +2117,87 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
             entryChanged_();
             }
         return 0;
+
+    case WM_VSCROLL:
+        /* The bar moving, in the four directions it can.
+         *
+         * The mapping is hardwspm.cpp's (its 2784-2816) because it is the one
+         * this application's behaviour was built around: an arrow is a wheel
+         * notch, the trough is the same page step PgUp and the wheel already
+         * page with, and the thumb tells the transcript directly -- the view
+         * jumps while the button is held -- the behaviour PM asks a style bit
+         * for, and Win32 gives without being asked (see makeScrollBar for what
+         * that cost to find out).
+         * ENDSCROLL and friends answer nothing: the view is already where the
+         * last track said to put it.
+         *
+         * The thumb's number goes to pmTranscriptJump as it stands, one-based
+         * arithmetic nowhere in sight: PM adds and subtracts 1 because its
+         * SBM_SETSCROLLBAR range starts at 1 (its 837-839) and this front set a
+         * range that starts at 0, so `pos` here is already the line the app
+         * counts.  Two hosts and two SDKs; the arithmetic belongs to whoever
+         * numbered the range.
+         *
+         * Both candidate positions are logged.  The documentation says HIWORD of
+         * wParam carries the thumb's place, and that HIWORD of lParam does
+         * instead when the scroll info was set with SIF_TRACKPOS -- which it is
+         * not.  A bar that jumped to the wrong line would be argued from those
+         * two numbers, so they are both in the log rather than one in the code
+         * and an assumption in the comment.  Two hundred of them, for the same
+         * reason as the sync log's budget: an arrow held for a second is twenty
+         * events, and the sequence is what is under test.
+         *
+         * One thing the burst itself taught, because it showed up as a hang
+         * first: a scroll bar takes the mouse when its button goes down and runs
+         * a message loop of its own until the button comes up.  The application
+         * is not in its event loop while that lasts -- measured, 1.2 s of held
+         * trough produced 25 page-downs with not one wait beat between them and
+         * the driver's next sync line only after the release.  So a page step
+         * here goes straight from the control into the transcript, past the
+         * application's own turn at the keyboard, and a wheel event queued by an
+         * arrow waits in the queue until the hand lets go.  That is the platform's
+         * arrangement, not this driver's; writing it down because the alternative
+         * is reading it as a frozen application the next time it shows up. */
+        {
+        const int code = (int) LOWORD( wParam );
+        const int posW = (int) (short) HIWORD( wParam );
+        const int posL = (int) (short) HIWORD( lParam );
+
+        ++gSbDepth;
+        if( gSbDepth > 1 && gSbVsbLogs < 200 )
+            {
+            ++gSbVsbLogs;
+            winuiLog( "vsb RE-entered, depth %d, code=%d\n", gSbDepth, code );
+            }
+        if( gSbVsbLogs < 200 )
+            {
+            ++gSbVsbLogs;
+            winuiLog( "vsb code=%d pos w=%d l=%d\n", code, posW, posL );
+            }
+        switch( code )
+            {
+        case SB_LINEUP:
+            queueWheelStep( mwUp );
+            break;
+        case SB_LINEDOWN:
+            queueWheelStep( mwDown );
+            break;
+        case SB_PAGEUP:
+            pmTranscriptPage( -1 );
+            break;
+        case SB_PAGEDOWN:
+            pmTranscriptPage( 1 );
+            break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION:
+            pmTranscriptJump( posW );
+            break;
+        default:
+            break;
+            }
+        --gSbDepth;
+        return 0;
+        }
 
     case WM_COMMAND:
         /* One notification from one child: the field's text is different, and
@@ -2016,6 +2348,7 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
         gStatusWnd = 0;          // and the band with it: it was a child
         gEntryWnd = 0;           // the same for the field, and for the
         gEntryOld = 0;           //   procedure kept to answer for it
+        gSbar = 0;               // and for the bar, which was a child too
         gKeysOnPage = 0;         // nothing is holding the keyboard any more
         if( gWin == hWnd )
             gWin = 0;
@@ -2152,13 +2485,20 @@ THardwareInfo::THardwareInfo() noexcept
      * the grid the environment asked for plus the strip under it. */
     want.left = 0;
     want.top = 0;
-    want.right = (LONG) gCols * gCellW;
+    /* The bar's column is paid for by the window, not by the grid: PM's width
+     * is `gCols * gCellPxW + gSbW` (its line 3391) for exactly the reason
+     * gridFor now subtracts gSbW -- the two halves of one decision, asked and
+     * spent in the same units.  Asked here, before the window exists, because
+     * gSbW is also what the first gridFor call reads. */
+    measureBarWidth();
+    want.right = (LONG) gCols * gCellW + gSbW;
     want.bottom = (LONG) gRows * gCellH + gBandH + gEntryH;
     AdjustWindowRect( &want, style, FALSE );
-    winuiLog( "asking for %ldx%ld client (%ldx%ld window) for a %dx%d grid, a %d px band and a %d px entry\n",
-            (long) (gCols * gCellW), (long) (gRows * gCellH + gBandH + gEntryH),
+    winuiLog( "asking for %ldx%ld client (%ldx%ld window) for a %dx%d grid, a %d px band, a %d px entry and a %d px bar\n",
+            (long) (gCols * gCellW + gSbW),
+            (long) (gRows * gCellH + gBandH + gEntryH),
             (long) (want.right - want.left), (long) (want.bottom - want.top),
-            (int) gCols, (int) gRows, gBandH, gEntryH );
+            (int) gCols, (int) gRows, gBandH, gEntryH, gSbW );
 
     gWin = CreateWindow( "atui", "atui", style,
                          CW_USEDEFAULT, CW_USEDEFAULT,
@@ -2205,6 +2545,12 @@ THardwareInfo::THardwareInfo() noexcept
                           ( wr.bottom - wr.top ) + d,
                           SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE );
         }
+    /* The bar last of the three children, and it is the only one of them whose
+     * pixels are asked for twice -- once from the window, in the width computed
+     * above, and once from itself, in positionScrollBar below.  Creating it here
+     * rather than before the entry means the strip's height is settled when the
+     * bar is asked how tall the page is. */
+    makeScrollBar( gWin );
     measureGrid( gWin );
     if( !ensureShadow() )
         winuiLog( "no shadow for a %dx%d grid: nothing can be drawn\n",
@@ -2236,6 +2582,8 @@ THardwareInfo::THardwareInfo() noexcept
     GetClientRect( gWin, &want );
     positionStatusBand( want.right - want.left, want.bottom - want.top );
     positionEntry( want.right - want.left, want.bottom - want.top );
+    positionScrollBar( want.right - want.left, want.bottom - want.top );
+    syncScrollBar();
     /* The keyboard starts in the field.  WM_SETFOCUS would put it there as
      * much as a click anywhere on the window does, and does not on this path:
      * the frame had the focus since CreateWindow and nothing has taken it away,
@@ -2243,10 +2591,10 @@ THardwareInfo::THardwareInfo() noexcept
      * before you can type in. */
     if( gEntryWnd != 0 )
         SetFocus( gEntryWnd );
-    winuiLog( "window: grid %dx%d cells of %dx%d, client %ldx%ld, entry %d px (line %d), band %d px, keys %s\n",
+    winuiLog( "window: grid %dx%d cells of %dx%d, client %ldx%ld, entry %d px (line %d), band %d px, bar %d px, keys %s\n",
             (int) gCols, (int) gRows, gCellW, gCellH,
             (long) (want.right - want.left), (long) (want.bottom - want.top),
-            gEntryH, gEntryLineH, gBandH,
+            gEntryH, gEntryLineH, gBandH, gSbW,
             gEntryWnd != 0 ? "in the field" : "on the frame" );
 }
 
@@ -2622,6 +2970,13 @@ void THardwareInfo::waitForEvents( int timeoutMs ) noexcept
             flushScreen();
             flushed = True;
             }
+        /* The bar is told what the page is once a beat, which is where
+         * hardwspm.cpp calls pmSyncScrollBar and for its reason: a transcript
+         * grows while the application is busy streaming, with no window message
+         * and no repaint that the bar would otherwise hear about.  The cost is
+         * two pointer reads and three comparisons on the way to a return, which
+         * is what the unchanged guard in syncScrollBar is for. */
+        syncScrollBar();
         if( anyInput() || gInterrupt )
             break;
         if( timeoutMs == 0 )
