@@ -1023,10 +1023,21 @@ static void queueKey( const TEvent &event )
         {
         ++gKeysLogged;
         /* What the application is told, in the same breath as what the platform
-         * sent: the three numbers each side of the translation, so a key that
-         * means the wrong thing can be traced to the step that changed it. */
+         * sent: the numbers each side of the translation, so a key that means the
+         * wrong thing can be traced to the step that changed it.
+         *
+         * Both halves come out of the event.  The vk and scan used to be read
+         * from the stash, and an injected key -- the Alt-X that a closed window
+         * sends -- never went through the stash, so the line printed the last
+         * real keystroke's vk and scan beside the injected chord's keyCode: the
+         * first reading of a close logged "vk=80 scan=19" for what was Alt-X,
+         * two numbers that were true about a key pressed a minute earlier and
+         * one that was true about the event being queued.  A diagnostic that
+         * mixes an event with whatever was last in a variable is how a wrong
+         * idea survives a measurement. */
         winuiLog( "key %ld: vk=%u scan=%02X ch=%02X state=%04X -> keyCode=%04X\n",
-                (long) (gKeysIn + 1), gStashVk, gStashScan,
+                (long) (gKeysIn + 1), gStashValid ? gStashVk : 0u,
+                event.keyDown.charScan.scanCode,
                 event.keyDown.charScan.charCode, event.keyDown.controlKeyState,
                 event.keyDown.keyCode );
         }
@@ -1083,16 +1094,34 @@ static void queueMouse( int x, int y, uchar buttons, ushort flags, uchar wheel,
  * The left/right split comes from the scan code and the extended bit, because
  * WM_KEYDOWN's virtual key is VK_SHIFT for either shift and only bit 24 of the
  * same lParam says which side of the keyboard it was on. */
-static ushort keyStateFromMessage( uchar scan, LONG lParam )
+static ushort keyStateFromMessage( uchar scan, LONG lParam, Boolean sysKey = False )
 {
     ushort state = 0;
     const Boolean extended = (Boolean) ((lParam & 0x01000000L) != 0);
+    /* Alt is a fact the message carries, not only a key state to look up.
+     * WM_SYSKEYDOWN is delivered because the system key was down when the key
+     * was pressed, and WM_SYSCHAR can only be a SYS message while it is held --
+     * bit 29 of lParam says the same thing for the keydown.  So a chord's Alt
+     * comes from the message when the message says it, and from the keyboard
+     * when the message is an ordinary key that happens to have been typed while
+     * Alt was held for some other reason.
+     *
+     * Reading GetKeyState alone is right most of the time and wrong exactly
+     * when it costs something: messages are queued, and an application that is
+     * busy comes to a chord after the hand has left Alt.  The chord then loses
+     * its modifier and arrives as the bare letter it was typed with, so Alt-P
+     * in the prompt is a 'p' in the prompt -- a command silently turned into
+     * text, which is the worse direction for a mistake to go in.  Nothing here
+     * can measure that race on purpose; what can be measured is that the flag
+     * comes from the message, which is the case the race would otherwise hit. */
+    const Boolean altDown = sysKey
+                            || (GetKeyState( VK_MENU ) & 0x8000) != 0;
 
     if( (GetKeyState( VK_SHIFT ) & 0x8000) != 0 )
         state |= (scan == 0x36) ? kbRightShift : kbLeftShift;
     if( (GetKeyState( VK_CONTROL ) & 0x8000) != 0 )
         state |= extended ? kbRightCtrl : kbLeftCtrl;
-    if( (GetKeyState( VK_MENU ) & 0x8000) != 0 )
+    if( altDown )
         state |= extended ? kbRightAlt : kbLeftAlt;
     if( (GetKeyState( VK_CAPITAL ) & 0x0001) != 0 )
         state |= kbCapsState;
@@ -1892,11 +1921,14 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
         /* Keep the key and wait one message for its character.  The batch flush
-         * in pumpMessages is what guarantees the wait ends. */
+         * in pumpMessages is what guarantees the wait ends.  A SYS keydown is
+         * the Alt chord, and the message number is what says so: see
+         * keyStateFromMessage for why the flag is not looked up alone. */
         gStashValid = True;
         gStashVk = (ushort) wParam;
         gStashScan = (uchar) ((lParam >> 16) & 0xFF);
-        gStashState = keyStateFromMessage( gStashScan, lParam );
+        gStashState = keyStateFromMessage( gStashScan, lParam,
+                                           msg == WM_SYSKEYDOWN );
         return 0;
 
     case WM_CHAR:
