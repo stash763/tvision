@@ -2019,6 +2019,314 @@ extern "C" void winuiKeysToPageKit( int on )
         }
 }
 
+// ---------------------------------------------------------------------------
+// The frame's menu: PM's chrome, built with calls rather than from a resource
+// ---------------------------------------------------------------------------
+//
+/* The item ids are PM's, unchanged: 1101..1110 for the commands, 1201 for the
+ * about box, and 1140 up for the conversation rows -- sixteen seats, which is
+ * the store's own cap (src/tui/sessions.h:85) and PM's row range (its WM_COMMAND
+ * answers 1140..1155, its line 2368).  They are a contract in three places on
+ * the PM side (tools/os2/atuipm.rc, pmTakeCommand at its 1020, and that
+ * WM_COMMAND) and in two here, and keeping the numbers the same is what lets a
+ * pick mean the same thing on both fronts.
+ *
+ * One part of PM's menu does not cross, and it is not a choice: atuipm.rc gives
+ * its three submenus ids of their own (File 1100, Sessions 1300, About 1200),
+ * and a Win32 popup has none -- measured, the driver's own dump of the live menu
+ * reports id=-1 for all three.  Nothing reads those numbers on either front: PM
+ * needs them because its menu is a window table, and the driver here holds the
+ * Sessions popup by handle.
+ *
+ * What is deliberately not PM's is the way the menu gets built.  PM declares it
+ * in a resource and loads it, because a PM frame with no resource segment does
+ * not come up at all and its RC/2 was the only compiler in reach; here the
+ * labels, their mnemonics and the keystroke each one stands for sit in the one
+ * table below that `takeCommand` reads, where a mismatch between an item and its
+ * chord is a line of code rather than a round trip to a machine.  A resource
+ * would split the contract across a language the driver cannot check, for no
+ * gain: nothing in this menu is data. */
+enum
+{
+    kCmdHelp      = 1101,
+    kCmdUndo      = 1102,
+    kCmdProviders = 1103,
+    kCmdSettings  = 1104,
+    kCmdTheme     = 1105,
+    kCmdSwitch    = 1106,
+    kCmdPrompts   = 1107,
+    kCmdSessions  = 1108,   // "Manage...": the dialog, and PM's Alt-N
+    kCmdQuit      = 1110,
+    kCmdAbout     = 1201,
+    kSessRows     = 1140,   // the conversations, sixteen seats
+    kSessRowMax   = 16
+};
+
+static HMENU                gMenu     = 0;    // the frame's bar
+static HMENU                gSessMenu = 0;    // its Sessions popup, kept by handle
+static int                  gSessPos  = -1;   // ... and where it sits in the bar
+static int                  gMenuH    = 0;    // px the menu took from the client
+static int                  gSessLogs = 0;    // the row sync's log budget
+
+/* A menu pick is a keystroke the application already answers.  This is PM's
+ * arrangement in full (its pmTakeCommand, 1020-1056, and the WM_COMMAND that
+ * calls it at 2373): the menu is chrome, the application's hot-key table is the
+ * truth, and the driver's job is to translate one into the other and log the
+ * translation.  The scans are the BIOS ones -- the same numbers PM's table
+ * carries, and the same ones the close box has always been answered with here
+ * (0x2D, Alt-X) -- and the state is kbAltShift, the state the quit injection
+ * uses, because a chord synthesised from a menu pick has no keyboard in it and
+ * must not depend on GetKeyState. */
+static void takeCommand( int id )
+{
+    struct CommandKey
+        {
+        int         id;
+        uchar       scan;
+        const char *name;
+        };
+    static const CommandKey kCommands[] =
+        {
+        { kCmdHelp,      0x23, "Alt-H help"         },
+        { kCmdUndo,      0x16, "Alt-U undo"         },
+        { kCmdSessions,  0x31, "Alt-N sessions"     },
+        { kCmdProviders, 0x19, "Alt-P providers"    },
+        { kCmdSettings,  0x17, "Alt-I settings"     },
+        { kCmdPrompts,   0x13, "Alt-R prompts"      },
+        { kCmdTheme,     0x14, "Alt-T theme"        },
+        { kCmdSwitch,    0x1F, "Alt-S switch model" },
+        { kCmdQuit,      0x2D, "Alt-X quit"         },
+        { kCmdAbout,     0x1E, "Alt-A about"        }
+        };
+
+    for( unsigned i = 0; i < sizeof( kCommands ) / sizeof( kCommands[ 0 ] ); ++i )
+        {
+        if( kCommands[ i ].id != id )
+            continue;
+        TEvent event;
+
+        makeKeyEvent( event, 0, kCommands[ i ].scan, kbAltShift );
+        winuiLog( "command %d -> %s\n", id, kCommands[ i ].name );
+        if( event.keyDown.keyCode != kbNoKey )
+            {
+            gLogVk = 0;    // no platform key behind this one; the log says so
+            queueKey( event );
+            }
+        else
+            winuiLog( "command %d: the chord made no key\n", id );
+        return;
+        }
+    /* Unmatched, and said so: an id that reaches here is a control's
+     * notification the driver has not been told about, and swallowing it in
+     * silence is how a child stops answering and nobody notices. */
+    winuiLog( "command %d: no chord for it\n", id );
+}
+
+/* The menu, read back off the menu object and written to the log.
+ *
+ * Why the driver reads its own menu, when the tool that measures everything else
+ * asks the window from outside: menu handles do not cross a process boundary.
+ * `GetMenu` from another process hands back a number that means nothing there --
+ * measured, and it fails quietly: `entrydrive menu` printed nothing at all,
+ * because GetMenuItemCount of a foreign menu is 0 and no error is set.  MSAA is
+ * the way an outside reader does it, and BC5 has no oleacc.h to ask.  So the
+ * instrument here is the one inside the process, reading the live HMENU rather
+ * than the values it was built from.
+ *
+ * And no outside route reaches a popup on this front, which is why this dump is
+ * the whole of the popup's evidence: neither a posted SC_KEYMENU carrying a
+ * mnemonic nor a posted WM_NCLBUTTONDOWN with HTMENU made a popup window appear
+ * under wine (both measured, with the desktop listed before and after), and the
+ * keyboard cannot open a menu here whatever it is posted to, because this driver
+ * translates every key message for the grid instead of passing it to
+ * DefWindowProc, which is the only thing that would put the window in menu mode.
+ * The bar is a mouse affordance; the keyboard path into the same commands is the
+ * chord table above, and that path is measured.
+ *
+ * `only` selects one popup by its position, or -1 for the bar itself. */
+static void logMenu( const char *why, int only, int budget )
+{
+    HMENU tops[ 8 ];
+    int nTops = 0;
+
+    if( gMenu == 0 || budget <= 0 )
+        return;
+
+    if( only < 0 )
+        {
+        tops[ 0 ] = gMenu;
+        nTops = 1;
+        }
+    else if( only < GetMenuItemCount( gMenu ) )
+        {
+        tops[ 0 ] = GetSubMenu( gMenu, only );
+        nTops = tops[ 0 ] != 0 ? 1 : 0;
+        }
+
+    for( int t = 0; t < nTops; ++t )
+        {
+        const int n = GetMenuItemCount( tops[ t ] );
+        char text[ 128 ];
+
+        for( int i = 0; i < n && budget > 0; ++i, --budget )
+            {
+            const UINT st = GetMenuState( tops[ t ], (UINT) i, MF_BYPOSITION );
+            const int len = GetMenuStringA( tops[ t ], (UINT) i, text,
+                                            (int) sizeof text - 1, MF_BYPOSITION );
+
+            text[ len > 0 ? len : 0 ] = 0;
+            winuiLog( "menu %s: %s[%d] id=%ld %s%s%s%s\"%s\"\n", why,
+                    only < 0 ? "" : "  ", i, (long) GetMenuItemID( tops[ t ], i ),
+                    ( st & MF_POPUP )     ? "popup "     : "",
+                    ( st & MF_SEPARATOR ) ? "separator " : "",
+                    ( st & MF_CHECKED )   ? "CHECKED "   : "",
+                    ( st & MF_GRAYED )    ? "grayed "    : "",
+                    text );
+            }
+        }
+}
+
+/* The bar itself, item by item, in PM's order and PM's words
+ * (tools/os2/atuipm.rc's MENU 256): one File popup carrying the dialogs, the
+ * divider, Switch model, the divider, Exit; then Sessions, whose rows are the
+ * store's; then About.  PM's words means its labels with its mnemonic letters
+ * too -- the resource's `~' is this platform's `&', and the letter PM underlines
+ * is the letter underlined here, because two fronts whose menus disagree about
+ * which key answers an item is worse than either menu on its own.
+ *
+ * Attached with SetMenu rather than as CreateWindow's
+ * hMenu argument, for one measurable reason: the menu takes a strip off the top
+ * of the client area, and the honest number for what it takes is the one
+ * measured around the call rather than the one SM_CYMENU quotes. */
+static void makeFrameMenu( HWND parent )
+{
+    RECT rc0, rc1;
+    HMENU file = 0, sess = 0, about = 0;
+
+    gMenu = CreateMenu();
+    if( gMenu == 0 )
+        {
+        winuiLog( "menu: none, error %lu: the chords still work, the bar does not\n",
+                (unsigned long) GetLastError() );
+        return;
+        }
+    file = CreatePopupMenu();
+    /* The popup's handle goes through `unsigned long`, not the SDK's own
+     * `UINT_PTR`: BC5's winuser.h predates that typedef -- it declares
+     * AppendMenu's third parameter as plain UINT -- and a driver that names a
+     * type its own SDK has never heard of does not compile on the machine the
+     * port is for.  Same 32 bits, one cast that says what it is doing, and the
+     * same reason this file spells WM_MOUSEWHEEL by hand. */
+    AppendMenuA( file, MF_STRING, kCmdHelp,      "&Help..." );
+    AppendMenuA( file, MF_STRING, kCmdUndo,      "&Undo file..." );
+    AppendMenuA( file, MF_SEPARATOR, 0, 0 );
+    AppendMenuA( file, MF_STRING, kCmdProviders, "&Providers..." );
+    AppendMenuA( file, MF_STRING, kCmdSettings,  "&Settings..." );
+    AppendMenuA( file, MF_STRING, kCmdPrompts,   "P&rompts..." );
+    AppendMenuA( file, MF_STRING, kCmdTheme,     "&Theme..." );
+    AppendMenuA( file, MF_SEPARATOR, 0, 0 );
+    AppendMenuA( file, MF_STRING, kCmdSwitch,    "Switch &model..." );
+    AppendMenuA( file, MF_SEPARATOR, 0, 0 );
+    AppendMenuA( file, MF_STRING, kCmdQuit,      "E&xit" );
+    AppendMenuA( gMenu, MF_POPUP, (unsigned long) file, "&File" );
+
+    /* The door and the divider are the menu's; the rows under the divider are
+     * the store's, put there by winuiSessionsMenuChangedKit.  Empty at birth is
+     * PM's state too: nothing calls the seam until the first change to the
+     * conversations (src/tui/app.cpp:2827-2894), so the rows arrive with the
+     * first message rather than with the window. */
+    sess = CreatePopupMenu();
+    AppendMenuA( sess, MF_STRING, kCmdSessions, "&Manage..." );
+    AppendMenuA( sess, MF_SEPARATOR, 0, 0 );
+    gSessMenu = sess;
+    gSessPos  = GetMenuItemCount( gMenu );
+    AppendMenuA( gMenu, MF_POPUP, (unsigned long) sess, "Sessio&ns" );
+
+    about = CreatePopupMenu();
+    AppendMenuA( about, MF_STRING, kCmdAbout, "&about..." );
+    AppendMenuA( gMenu, MF_POPUP, (unsigned long) about, "&About" );
+
+    GetClientRect( parent, &rc0 );
+    SetMenu( parent, gMenu );
+    DrawMenuBar( parent );
+    GetClientRect( parent, &rc1 );
+
+    gMenuH = ( rc0.bottom - rc0.top ) - ( rc1.bottom - rc1.top );
+    winuiLog( "menu: %d items, %ldx%ld client before, %ldx%ld after: it costs %d px\n",
+            GetMenuItemCount( gMenu ),
+            (long) ( rc0.right - rc0.left ), (long) ( rc0.bottom - rc0.top ),
+            (long) ( rc1.right - rc1.left ), (long) ( rc1.bottom - rc1.top ),
+            gMenuH );
+
+    /* The page pays nothing for the chrome: the client area the grid was sized
+     * for is put back by growing the window, which is the same decision the
+     * entry field's height is (see the "planned/grown" line above) and PM's
+     * reason for the row it does not spend.  Before ShowWindow, so nobody
+     * watches the window resize itself. */
+    if( gMenuH > 0 )
+        {
+        RECT wr;
+
+        if( GetWindowRect( parent, &wr ) != 0 )
+            SetWindowPos( parent, 0, 0, 0, wr.right - wr.left,
+                          ( wr.bottom - wr.top ) + gMenuH,
+                          SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE );
+        }
+    logMenu( "built", -1, 40 );
+    for( int p = 0; p < GetMenuItemCount( gMenu ); ++p )
+        logMenu( "built", p, 24 );
+}
+
+/* The kit's sessionsMenuChanged (src/tui/pmdialogs.h): the conversations under
+ * the divider, kept in step with the store.  PM's version
+ * (hardwspm.cpp:3648-3690) walks sixteen ids asking MM_ISITEMVALID and inserts,
+ * checks and deletes as the counts say; here the same three calls in Windows'
+ * spelling, and the same shape -- Manage and the divider stay, the rows after
+ * them are rebuilt.
+ *
+ * Rebuilt rather than patched: the store's order is the menu's order, and a row
+ * that moved would need its text, its position and its check mark all corrected.
+ * Deleting by id and appending in order is three calls per row and cannot leave
+ * a row in the wrong place, which is the failure that would be visible. */
+extern "C" void winuiSessionsMenuChangedKit( void )
+{
+    if( gSessMenu == 0 )
+        {
+        if( gSessLogs < 2 )
+            {
+            ++gSessLogs;
+            winuiLog( "menu rows: no Sessions menu on this window\n" );
+            }
+        return;
+        }
+
+    const int count  = pmSessionsCount();
+    const int active = pmSessionsActive();
+    const int n = count > kSessRowMax ? kSessRowMax : count;
+    int shown = 0;
+
+    for( int i = 0; i < kSessRowMax; ++i )
+        DeleteMenu( gSessMenu, (UINT) ( kSessRows + i ), MF_BYCOMMAND );
+    for( int i = 0; i < n; ++i )
+        {
+        if( AppendMenuA( gSessMenu, MF_STRING, (UINT) ( kSessRows + i ),
+                         pmSessionsMenuLabel( i ) ) )
+            ++shown;
+        }
+    if( active >= 0 && active < n )
+        CheckMenuItem( gSessMenu, (UINT) ( kSessRows + active ),
+                       MF_BYCOMMAND | MF_CHECKED );
+
+    if( gSessLogs < 16 )
+        {
+        ++gSessLogs;
+        winuiLog( "menu rows: shown %d of %d, active %d%s\n", shown, count, active,
+                count > kSessRowMax ? " (the store holds more than the menu has seats)"
+                                    : "" );
+        logMenu( "rows", gSessPos, 24 );
+        }
+}
+
 //
 // The window procedure.
 //
@@ -2059,7 +2367,13 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
         LONG frameW, frameH;
 
         SetRectEmpty( &frame );
-        AdjustWindowRect( &frame, (DWORD) GetWindowLong( hWnd, GWL_STYLE ), FALSE );
+        /* The third argument is "does this window have a menu bar", and it is
+         * asked rather than assumed because the answer changes what the system
+         * adds to the height: a menu bar is chrome the client area does not have,
+         * so a minimum computed with FALSE is a minimum that cannot hold its
+         * rows once the menu exists.  The driver knows whether it made one. */
+        AdjustWindowRect( &frame, (DWORD) GetWindowLong( hWnd, GWL_STYLE ),
+                          gMenu != 0 ? TRUE : FALSE );
         frameW = frame.right - frame.left;
         frameH = frame.bottom - frame.top;
         mmi->ptMinTrackSize.x = (LONG) kMinCols * gCellW + gSbW + frameW;
@@ -2208,6 +2522,32 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
         }
 
     case WM_COMMAND:
+        /* A menu pick first, before the child notifications below: for a menu
+         * the source is the frame and `HIWORD(wParam)` is 0, while a control's
+         * notification code is never 0, so the two never ask for the same
+         * branch.  PM's order is the same (its 2348: the entry's MLN_* first
+         * because PM delivers those through this same door, the rows next, the
+         * table last); here the field's EN_CHANGE is the only control
+         * notification, and it is the branch below.
+         *
+         * The conversation rows are not a chord -- the payload is an index, and
+         * the application's own switch verb is what the row means.  This runs on
+         * the window procedure's stack, which is the shape pmPromptSubmit has
+         * always had, and the range is the same contract PM's resource and
+         * driver share (1140..1155). */
+        if( HIWORD( wParam ) == 0 )
+            {
+            const int id = (int) LOWORD( wParam );
+
+            if( id >= kSessRows && id < kSessRows + kSessRowMax )
+                {
+                winuiLog( "menu: session row %d\n", id - kSessRows );
+                pmMenuSessionChosen( (unsigned) ( id - kSessRows ) );
+                return 0;
+                }
+            takeCommand( id );
+            return 0;
+            }
         /* One notification from one child: the field's text is different, and
          * its height may be the thing that has to follow.
          *
@@ -2357,6 +2697,14 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
         gEntryWnd = 0;           // the same for the field, and for the
         gEntryOld = 0;           //   procedure kept to answer for it
         gSbar = 0;               // and for the bar, which was a child too
+        /* The menu goes with the window -- the system destroys a menu attached
+         * with SetMenu when the window dies -- so these are not freed here; they
+         * are forgotten, which matters because the kit can still be asked to
+         * refresh rows by an application finishing its exit, and a stale HMENU is
+         * a handle into somebody else's object.  Null says what is true. */
+        gMenu = 0;
+        gSessMenu = 0;
+        gSessPos = -1;
         gKeysOnPage = 0;         // nothing is holding the keyboard any more
         if( gWin == hWnd )
             gWin = 0;
@@ -2558,6 +2906,11 @@ THardwareInfo::THardwareInfo() noexcept
      * above, and once from itself, in positionScrollBar below.  Creating it here
      * rather than before the entry means the strip's height is settled when the
      * bar is asked how tall the page is. */
+    /* The menu before the bar, so the bar is asked how tall the page is after
+     * the chrome has taken its strip and the window has paid it back: the two
+     * corrections this constructor makes -- the entry's 2 px and the menu's --
+     * both land before a single pixel is laid out. */
+    makeFrameMenu( gWin );
     makeScrollBar( gWin );
     measureGrid( gWin );
     if( !ensureShadow() )

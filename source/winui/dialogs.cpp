@@ -91,6 +91,7 @@ extern "C" int  winuiTextToWide( const char *text, WCHAR *wide, int maxWide );
 extern "C" int  winuiWideToText( const WCHAR *wide, char *text, int maxBytes );
 extern "C" void winuiStatusKit( const char *text );
 extern "C" void winuiKeysToPageKit( int on );
+extern "C" void winuiSessionsMenuChangedKit( void );
 
 /* ------------------------------------------------------------ about ------- */
 
@@ -1975,13 +1976,13 @@ static const PmDialogs kPmDialogs =
      * same rule the status band above is under. */
     &winuiKeysToPageKit,     // keysToPage
 
-    /* Null, and null is the right answer here rather than work not done: this front
-     * has no native menu bar to keep in step.  hardwwin.cpp creates no menu (no
-     * CreateMenu, no AppendMenu anywhere in it) and the Sessions menu is tvision's
-     * own, drawn in the grid from the store at paint time, so it cannot drift from
-     * it.  The field exists for PM, whose menu is a toolkit object holding a copy of
-     * every title. */
-    0                       // sessionsMenuChanged
+    /* The rows under the Sessions divider.  Unlike the last increment, this one
+     * is not a null with a reason: hardwwin.cpp now builds a real menu bar, so
+     * the menu does hold a copy of every conversation title and can drift from
+     * the store exactly like PM's toolkit menu can -- which is what this seam is
+     * for.  The builder is in hardwwin.cpp, by the menu it keeps in step, for
+     * the same reason the band and the traffic light above are. */
+    &winuiSessionsMenuChangedKit   // sessionsMenuChanged
     };
 
 void pmDialogsInstall( void )
