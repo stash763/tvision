@@ -2125,23 +2125,22 @@ static void takeCommand( int id )
 /* The menu, read back off the menu object and written to the log.
  *
  * Why the driver reads its own menu, when the tool that measures everything else
- * asks the window from outside: menu handles do not cross a process boundary.
- * `GetMenu` from another process hands back a number that means nothing there --
- * measured, and it fails quietly: `entrydrive menu` printed nothing at all,
- * because GetMenuItemCount of a foreign menu is 0 and no error is set.  MSAA is
- * the way an outside reader does it, and BC5 has no oleacc.h to ask.  So the
- * instrument here is the one inside the process, reading the live HMENU rather
- * than the values it was built from.
+ * asks the window from outside, and what an outside reader gets differs by
+ * host.  On the Windows 10 target `entrydrive menu` read the three top items and
+ * `menupop` opened a popup -- a window 171x209 at 138,180, with these very item
+ * texts in the capture.  Under wine the same GetMenu handed back a non-null
+ * handle (0x2005e) whose item count read 0 with no error set, and neither
+ * SC_KEYMENU nor a posted WM_NCLBUTTONDOWN with HTMENU made a popup appear.  A
+ * menu's handles and its modal loop belong to the system that made them, so an
+ * outside reader is a per-host thing; this log line is not, which is why both
+ * records are kept.
  *
- * And no outside route reaches a popup on this front, which is why this dump is
- * the whole of the popup's evidence: neither a posted SC_KEYMENU carrying a
- * mnemonic nor a posted WM_NCLBUTTONDOWN with HTMENU made a popup window appear
- * under wine (both measured, with the desktop listed before and after), and the
- * keyboard cannot open a menu here whatever it is posted to, because this driver
- * translates every key message for the grid instead of passing it to
- * DefWindowProc, which is the only thing that would put the window in menu mode.
- * The bar is a mouse affordance; the keyboard path into the same commands is the
- * chord table above, and that path is measured.
+ * One thing is the same on both, and it is a consequence of this driver rather
+ * than of the system: the keyboard cannot open the menu here, because the window
+ * procedure translates every key message for the grid instead of passing it to
+ * DefWindowProc, which is the only thing that enters menu mode.  The bar is
+ * therefore a mouse affordance -- its mouse is the owed real-pointer pass -- and
+ * the keyboard path into the same commands is the chord table above, measured.
  *
  * `only` selects one popup by its position, or -1 for the bar itself. */
 static void logMenu( const char *why, int only, int budget )
