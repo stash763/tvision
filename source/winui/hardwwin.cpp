@@ -273,6 +273,14 @@ static uchar              gButtons    = 0;    // tvision's mb* bits, held betwee
  * event, so a key can never sit here unnoticed. */
 static Boolean            gStashValid = False;
 static ushort             gStashVk    = 0;
+/* The vk the key log prints, captured when the stash is consumed.  The event
+ * itself has no vk -- it speaks the BIOS language of scan codes -- and the log
+ * line used to read gStashVk at the moment the event was queued, which was a
+ * true number for a key typed a minute earlier whenever the caller was the
+ * injected Alt-X.  Keeping vk is worth the extra variable: the tool that sent
+ * F1 instead of P was caught because vk and scan disagreed, and a field that is
+ * either exact or absent is worth more than one that is merely present. */
+static ushort             gLogVk      = 0;
 static uchar              gStashScan  = 0;
 static ushort             gStashState = 0;
 
@@ -1036,7 +1044,7 @@ static void queueKey( const TEvent &event )
          * mixes an event with whatever was last in a variable is how a wrong
          * idea survives a measurement. */
         winuiLog( "key %ld: vk=%u scan=%02X ch=%02X state=%04X -> keyCode=%04X\n",
-                (long) (gKeysIn + 1), gStashValid ? gStashVk : 0u,
+                (long) (gKeysIn + 1), gLogVk,
                 event.keyDown.charScan.scanCode,
                 event.keyDown.charScan.charCode, event.keyDown.controlKeyState,
                 event.keyDown.keyCode );
@@ -1187,7 +1195,10 @@ static void stashFlush( uchar ascii )
     gStashValid = False;
     makeKeyEvent( event, ascii, gStashScan, gStashState );
     if( event.keyDown.keyCode != kbNoKey )
+        {
+        gLogVk = gStashVk;    // this event's own platform key, taken now
         queueKey( event );
+        }
 }
 
 /* The character channel.  WM_CHAR carries what the keyboard layout produced;
@@ -2582,7 +2593,10 @@ void THardwareInfo::waitForEvents( int timeoutMs ) noexcept
         gQuitSent = True;
         makeKeyEvent( event, 0, 0x2D, kbAltShift );
         if( event.keyDown.keyCode != kbNoKey )
+            {
+            gLogVk = 0;    // no platform key behind this one; the log says so
             queueKey( event );
+            }
         winuiLog( "quit key sent\n" );
         }
     if( gClosed && GetTickCount() - gClosedMs >= (unsigned long) kQuitForceMs )
