@@ -90,6 +90,7 @@ extern "C" void winuiTraceFrameMessages( int on );
 extern "C" int  winuiTextToWide( const char *text, WCHAR *wide, int maxWide );
 extern "C" int  winuiWideToText( const WCHAR *wide, char *text, int maxBytes );
 extern "C" void winuiStatusKit( const char *text );
+extern "C" void winuiKeysToPageKit( int on );
 
 /* ------------------------------------------------------------ about ------- */
 
@@ -1967,7 +1968,12 @@ static const PmDialogs kPmDialogs =
      * window, which is what app.cpp's pushNativeStatus_ pushes when the front is
      * windowed.  hardwspm.cpp's pmStatusKit is the same offer in PM's spelling. */
     &winuiStatusKit,         // status
-    0,                       // keysToPage: the entry field that needs it is not built yet
+    /* The keyboard's traffic light, hardwspm.cpp's pmKeysToPageKit again in
+     * Windows' spelling: with the entry field holding the keys, a tvision modal
+     * drawn over the grid would starve, because this front answers keys for the
+     * window that has the focus.  Null until the field exists, which is the
+     * same rule the status band above is under. */
+    &winuiKeysToPageKit,     // keysToPage
 
     /* Null, and null is the right answer here rather than work not done: this front
      * has no native menu bar to keep in step.  hardwwin.cpp creates no menu (no

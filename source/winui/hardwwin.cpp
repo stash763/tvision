@@ -127,6 +127,24 @@ enum
      * purpose: the same string arrives at either. */
     kStatusMax      = 256,
 
+    /* The entry field's text, in bytes.  PM states the same ceiling for the
+     * same field (hardwspm.cpp:376, "the control is memory-bound, so the
+     * limit is one we state") and the two fronts keep it equal on purpose:
+     * how much may be pasted is one question with one answer. */
+    kEntryMaxChars  = 4096,
+
+    /* The tallest the strip may get however the setting reads, in lines:
+     * PM's last-mile clamp (hardwspm.cpp:1651, "taller than any screen this
+     * ships to").  The setting itself comes from the application; this one
+     * is what the number is spent as pixels, so it is checked here. */
+    kEntryCapMax    = 40,
+
+    /* The entry field's control id.  Not in dlgres.h, which is for the
+     * controls a resource template builds, but in that range because the
+     * range is this front's own and keeps the number clear of IDOK,
+     * IDCANCEL and the 100s an application header carries. */
+    kEntryCtl       = 1401,
+
     kRunMax         = 240,      // cells in one ExtTextOut: a longer run is drawn
                                 //   in pieces, which keeps the wide buffer small
     kKeyQueue       = 32,       // keystrokes held between the pump and the drain
@@ -185,6 +203,44 @@ static int                gBandH      = 0;    // px the band owns; 0 until measu
 static HFONT              gUiFont     = 0;    // the band's font, not the cell's
 static HBRUSH             gBandBrush  = 0;    // the frame's own color, see WM_CTLCOLORSTATIC
 static char               gStatusText[ kStatusMax ] = "atui";
+
+/* The entry field, the strip between the grid and the band, and the owner of
+ * the keyboard on the main screen.
+ *
+ * The three heights are the ones the grid's arithmetic reads: gEntryH is what
+ * the strip owns right now, taken off the client area beside gBandH before the
+ * rows are counted, so a prompt that grows costs wrapped lines of transcript
+ * and nothing else; gEntryH1 is what one line costs, the height an empty field
+ * returns to; gEntryLineH is what each further wrapped line costs.  PM's
+ * numbers, its names, its shapes (hardwspm.cpp:324 and 373).
+ *
+ * gEntryOld is the EDIT's own window procedure, kept so the four meanings this
+ * driver takes out of the stream can hand everything else back to the control
+ * unchanged. */
+static HWND               gEntryWnd   = 0;
+static WNDPROC            gEntryOld   = 0;
+static int                gEntryH     = 0;    // px the strip owns; 0 until it exists
+static int                gEntryH1    = 0;    // one line of it, measured
+static int                gEntryLineH = 0;    // px per wrapped line, measured
+
+/* The kit's keysToPage counter: how many tvision modals are running over the
+ * page right now.  A count rather than a flag because a dialog that opens a
+ * dialog must hand the keys back exactly once -- the nesting is the
+ * application's (src/tui/app.cpp:execDialog_) and the transitions are here. */
+static int                gKeysOnPage = 0;
+
+/* Two buffers, because the hand-over and the measurement must not share one.
+ * Clearing the field to submit fires EN_CHANGE, and this front's notification
+ * reads the field again; PM's reason and its fingerprint are written at
+ * hardwspm.cpp:381, where one buffer made every submit arrive empty.  Static
+ * rather than local: 4 KB of stack is not something to bet on a 1997 linker's
+ * default stack reservation, and the submit is not reentrant. */
+static WCHAR              gEntryWide[ kEntryMaxChars + 2 ];
+static char               gEntryHand[ kEntryMaxChars + 2 ];
+static int                gEntryGrowLogs  = 0;
+static int                gEntryCountLogs = 0;    // the count's own log budget
+static int                gEntryCounting  = 0;    // the recount's own re-entry guard
+static int                gEntryRefusals  = 0;
 
 /* The shadow: what the application last drew.  Two byte arrays, as on the OS/2
  * front, because that is the shape of a cell in video memory and it keeps a
@@ -822,13 +878,16 @@ extern "C" void winuiStatusKit( const char *text )
  * deciding to commit to it -- which is what applyClientSize does before it moves
  * the grid, reallocates the shadow and tells the application.
  *
- * The band comes off the height first: the rows are what is left after it, so a
- * window that grows by the height of one row either gains a row of transcript or
- * stays the same, and never has its last row hidden. */
+ * Both strips come off the height first -- the band's pixels and the entry
+ * field's, at the same end of the client area -- so the rows are what is left
+ * after them, and a window that grows by the height of one row either gains a
+ * row of transcript or stays the same, and never has its last row hidden
+ * behind the chrome.  The same arithmetic as PM's, read at its line 1204:
+ * `rows = (ch - gEntryH - gStatusH) / gCellPxH`. */
 static void gridFor( int w, int h, ushort *cols, ushort *rows )
 {
     int c = w / gCellW;
-    int r = ( h - gBandH ) / gCellH;
+    int r = ( h - gBandH - gEntryH ) / gCellH;
 
     if( c < kMinCols )
         c = kMinCols;
@@ -1120,6 +1179,558 @@ static uchar oemByteFor( WCHAR ch )
 }
 
 //
+// The entry field.
+//
+
+/* The application's cap on the strip's height, read the way hardwspm.cpp reads
+ * it (its line 420): a plain C question across the library boundary, answered
+ * from the settings, and clamped again here because it is about to be spent as
+ * pixels of window. */
+extern "C" int pmKitPromptLines( void );
+
+/* What one line of the strip's font costs, measured on the control's own
+ * device context with the control's own font.  PM insists on the same
+ * precision for a reason it wrote down (hardwspm.cpp:349: "the font's PITCH
+ * measured on the control's own PS -- budgeting the baseline extent alone
+ * clipped every line"): the number that wraps text is the number the control
+ * lays it out with, not a metric read off another window.
+ *
+ * The font is the cell's, not the band's.  PM sets a fixed-pitch face on the
+ * entry (its pmSetFixedFont_, line 1459) and this front has one already for the
+ * same reason -- it is the family that carries the CP437 glyphs the application
+ * writes, and what the user types should read like the text it becomes.  It has
+ * the additional use that the number comes out equal to gCellH, so the height
+ * the constructor plans before the control exists is the height it measures. */
+static void measureEntryFont( void )
+{
+    HDC dc = GetDC( gEntryWnd != 0 ? gEntryWnd : gWin );
+    TEXTMETRIC tm;
+    HFONT old = 0;
+    int h = 0;
+
+    if( gFont != 0 )
+        old = (HFONT) SelectObject( dc, gFont );
+    if( GetTextMetrics( dc, &tm ) != 0 )
+        h = tm.tmHeight;
+    if( old != 0 )
+        SelectObject( dc, old );
+    ReleaseDC( gEntryWnd != 0 ? gEntryWnd : gWin, dc );
+
+    if( h < kCellHMin || h > kCellHMax )
+        {
+        winuiLog( "entry: line %d px is not a line; using the cell's %d\n",
+                h, gCellH );
+        h = gCellH;
+        }
+    gEntryLineH = h;
+    winuiLog( "entry: one text line is %d px on the control's own DC (the cell's %d)\n",
+            gEntryLineH, gCellH );
+}
+
+/* How many display lines the strip's text occupies.
+
+   PM asks this question of its own arithmetic (hardwspm.cpp:1560: measure every
+   word with GpiQueryTabbedTextExtent, wrap at the width, count the lines) because
+   its MLE will not answer it -- the control keeps its layout to itself and the
+   front has to form an opinion about it from font metrics.  That arithmetic is
+   PM's most delicate piece of measuring and it carries two postmortems about a
+   ruler that reported zero and folded an eight-line prompt to one line.
+
+   An EDIT answers the question itself, in EM_GETLINECOUNT, and its answer is by
+   construction the layout it is drawing: wrapped lines counted at the width it
+   has, in the font it was given, with a trailing hard break counting the empty
+   line after it and a word too long for the line broken across lines.  All of
+   that was measured here rather than believed from documentation
+   (tools/bcc/probe_entry_rect.cpp): the paragraph PM's ruler would have counted
+   came out 4 lines at 380 pixels wide and the same text 8 at the narrower width
+   the control had; "a newline b" counted 2 and "a newline b newline" counted 3;
+   a 34-character word in a 60-pixel field counted 11.
+
+   Two things this buys that are worth naming.  A count the control cannot
+   contradict means the height and the text cannot drift apart, which is the
+   failure PM's triple-witness polling exists to catch.  And EM_GETLINECOUNT
+   carries no pointer, so it can be read from another process: the entry field's
+   line count is measurable by tools/bcc/entrydrive.exe without the driver's
+   cooperation, which is how a claim about growth gets checked by something other
+   than the code that made it.
+
+   Answers 0 for "no answer", and the caller treats that as silence and keeps the
+   strip the shape it has -- PM's convention, and its reason (its 1572 and 1582). */
+static int entryLineCount_( void )
+{
+    const LONG n = SendMessage( gEntryWnd, EM_GETLINECOUNT, 0, 0 );
+
+    return n > 0 ? (int) n : 0;
+}
+
+/* The rectangle the control lays its text out in, when it can be believed.
+
+   EM_GETRECT is the documented source and the measured one: it filled in a
+   correct rectangle at every size tried and returned FALSE doing it, under this
+   SDK and this Wine, on every call the probe made (tools/bcc/probe_entry_rect.cpp
+   again: "EM_GETRECT -> 0 error 0; rect 1,1-375,40").  A return code that lies
+   cannot be the test, and a rectangle that is not a rectangle cannot be used --
+   so the rect is what is examined: non-empty, and inside the client area.  That
+   test also gives the documented single-line answer its correct meaning, because
+   a single-line EDIT returns an empty rectangle and an empty rectangle is not
+   one to lay text out in. */
+static Boolean credibleRect_( RECT *fr )
+{
+    RECT cr;
+
+    fr->left = fr->top = fr->right = fr->bottom = 0;
+    if( gEntryWnd == 0 || SendMessage( gEntryWnd, EM_GETRECT, 0,
+                                       (LPARAM) fr ) != 0
+        || GetClientRect( gEntryWnd, &cr ) == 0 )
+        return False;
+    if( fr->left < 0 || fr->top < 0 || fr->right <= fr->left
+        || fr->bottom <= fr->top )
+        return False;
+    if( fr->right > cr.right || fr->bottom > cr.bottom )
+        return False;
+    return True;
+}
+
+/* Where the strip goes: the client's whole width, immediately above the band,
+ * which is the stack PM tiles (hardwspm.cpp:3350: the status on the floor and
+ * the entry above it, the page over both). */
+static void positionEntry( LONG clientW, LONG clientH )
+{
+    if( gEntryWnd == 0 )
+        return;
+    if( MoveWindow( gEntryWnd, 0, clientH - gBandH - gEntryH, clientW,
+                    (LONG) gEntryH, True ) == 0 )
+        {
+        if( gEntryRefusals < 4 )
+            {
+            ++gEntryRefusals;
+            winuiLog( "entry: MoveWindow failed, error %lu\n",
+                    (unsigned long) GetLastError() );
+            }
+        }
+}
+
+/* The strip's height for a text of `lines` wrapped lines, and the reason the
+ * window's grid may change with it.  PM's formula, its clamp and its floor
+ * (hardwspm.cpp:1659): one line's height, one more per wrapped line, never so
+ * tall that the page loses its minimum, and never shorter than one line.
+ * Above the cap the height stops and the control scrolls -- the promised
+ * "stays visible to N lines, then begins scrolling". */
+static void entryGrowTo_( int lines )
+{
+    LONG maxH, want;
+    RECT rc;
+    int cap;
+
+    if( gEntryWnd == 0 || gEntryH1 == 0 || gWin == 0 )
+        return;
+    cap = pmKitPromptLines();
+    if( cap < 1 )
+        cap = 1;
+    if( cap > kEntryCapMax )
+        cap = kEntryCapMax;
+    if( lines > cap )
+        lines = cap;
+
+    GetClientRect( gWin, &rc );
+    maxH = ( rc.bottom - rc.top ) - gBandH - (LONG) kMinRows * (LONG) gCellH;
+    want = (LONG) gEntryH1 + (LONG) ( lines - 1 ) * (LONG) gEntryLineH;
+    if( want > maxH )
+        want = maxH;
+    if( want < gEntryH1 )
+        want = gEntryH1;
+    if( want == gEntryH )
+        return;
+
+    gEntryH = (int) want;
+    if( gEntryGrowLogs < 16 )
+        {
+        ++gEntryGrowLogs;
+        winuiLog( "entry grow lines %d h %d cap %d\n", lines, gEntryH, cap );
+        }
+    positionEntry( rc.right - rc.left, rc.bottom - rc.top );
+    /* The grid has just lost or regained the strip's pixels, and everything
+     * that follows from a size change follows here too: the shadow, tvision's
+     * buffer, the layout. */
+    applyClientSize( rc.right - rc.left, rc.bottom - rc.top );
+}
+
+/* EN_CHANGE: the control says its text is different, which is the only moment
+ * the height is worth asking about.  PM cannot afford this conversation -- its
+ * MLE answers nothing on its own initiative, so that front polls an eighth of its
+ * beats and distrusts a single reading (hardwspm.cpp:336 and 360).  An EDIT
+ * answers when asked and answers on its own initiative when its text changes, so
+ * the growth engine here is this function and the control's count.  That
+ * difference belongs to the control; it is not a place where this front got to be
+ * simpler than the other one.
+ *
+ * The same function answers a width change: WM_SIZE calls it too, because a
+ * narrower window wraps the same text over more lines and the height has to
+ * follow a width that moved even though the text did not. */
+static void entryChanged_( void )
+{
+    int lines;
+
+    /* "Not while I am counting": entryGrowTo_ ends in a client-size change and a
+     * relayout, and a relayout is the sort of thing that can ask this function a
+     * question.  It is less likely to matter than it was when the count was
+     * arithmetic over the strip's own width -- showing and hiding a scroll bar
+     * was that loop, and there is no scroll bar -- and a flag held across a count
+     * is cheaper than re-deriving, every time it is read, that nothing on the far
+     * side of that relayout can re-enter. */
+    if( gEntryWnd == 0 || gEntryCounting != 0 )
+        return;
+    ++gEntryCounting;
+
+    lines = entryLineCount_();
+    /* The count and the shape it was taken in, while a run is short enough for
+     * the lines to mean something.  Growth logs itself only when the height
+     * actually moves, and "the control said three and the strip stayed one" is
+     * the finding a measurement of this strip is most likely to need. */
+    if( gEntryCountLogs < 24 )
+        {
+        ++gEntryCountLogs;
+        winuiLog( "entry change chars %d lines %d h %d\n",
+                (int) SendMessage( gEntryWnd, WM_GETTEXTLENGTH, 0, 0 ),
+                lines, gEntryH );
+        }
+    if( lines <= 0 )
+        {
+        /* No answer from the control: keep the shape the strip has.  Silence is
+         * the reading PM chose for the same silence (its 1572), for the same
+         * reason -- guessing "one" folds a prompt that is three lines of text
+         * into a window that shows one of them. */
+        --gEntryCounting;
+        return;
+        }
+    entryGrowTo_( lines );
+    --gEntryCounting;
+}
+
+/* CR/LF pairs down to bare LFs, in place: what the control stores is the
+ * platform's line ending and what submitMessage_ expects is the application's,
+ * which is the same compaction pmUnCrlf_ does on the way to PM's hand
+ * (hardwspm.cpp:1871).  Returns the new length. */
+static int entryUnCrlf_( char *p, int n )
+{
+    int w = 0, i;
+
+    for( i = 0; i < n; ++i )
+        {
+        if( p[ i ] == '\r' )
+            {
+            if( i + 1 < n && p[ i + 1 ] == '\n' )
+                continue;
+            p[ w++ ] = '\n';
+            }
+        else
+            p[ w++ ] = p[ i ];
+        }
+    p[ w ] = 0;
+    return w;
+}
+
+/* The submit.  Read the field into its own buffer, clear the control, shrink
+ * the strip, and only then hand the copy over: pmPromptSubmit runs the
+ * application's whole Enter path -- submitMessage_, and the "submit refused"
+ * that path arrives at when a turn is already in flight -- and it must not be
+ * looking at a field it can still change, nor at a buffer the clear has just
+ * rewritten. */
+static void entrySubmit_( void )
+{
+    int n, len;
+
+    if( gEntryWnd == 0 )
+        return;
+    n = (int) GetWindowTextW( gEntryWnd, gEntryWide,
+                              (int) (sizeof gEntryWide / sizeof gEntryWide[ 0 ]) - 1 );
+    if( n < 0 )
+        n = 0;
+    gEntryWide[ n ] = 0;
+    len = winuiWideToText( gEntryWide, gEntryHand,
+                           (int) sizeof gEntryHand - 1 );
+    if( len < 0 )
+        len = 0;
+    gEntryHand[ len ] = 0;
+    len = entryUnCrlf_( gEntryHand, len );
+
+    winuiLog( "entry: submit %d byte(s)\n", len );
+    /* Clear, then ask for the one-line height by name.  The asking is not
+     * caution: WM_SETTEXT does not send EN_CHANGE (measured, and it does not send
+     * it for an empty string either), so a strip that three lines of text had
+     * grown to would have stayed there through the submit and only come down on
+     * the next keystroke or resize.  Everything a user does to this field
+     * notifies; clearing it from here is the one thing that does not. */
+    SetWindowTextW( gEntryWnd, L"" );
+    entryGrowTo_( 1 );
+    pmPromptSubmit( gEntryHand );
+}
+
+/* The control's procedure, with four meanings taken out of the stream.
+ *
+ * Everything the four are not goes back to the EDIT unchanged, which is the
+ * point of subclassing rather than drawing a prompt: the editing, selection,
+ * clipboard, undo and insertion point in this field are the platform's and
+ * have been tested longer than this port has existed.
+ *
+ * It sits after the frame's key helpers because it reads the modifier state the
+ * same way the frame does -- GetKeyState through keyStateFromMessage, since a
+ * WM_CHAR says what was typed rather than who was holding it down. */
+static LRESULT CALLBACK entryProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam )
+{
+    switch( msg )
+        {
+    case WM_SYSKEYDOWN:
+    case WM_SYSCHAR:
+        /* The Alt channel belongs to the frame: that is where this front turns
+         * an Alt chord into the tvision event the command table matches.  The
+         * chord arrives here because the entry has the focus, and the stash in
+         * winProc joins the keydown to its character exactly as it does when
+         * the frame is the focused window. */
+        if( gWin != 0 )
+            return SendMessage( gWin, msg, wParam, lParam );
+        break;
+
+    case WM_CHAR:
+        {
+        const ushort state = keyStateFromMessage(
+                                 (uchar) ((lParam >> 16) & 0xFF), lParam );
+        switch( (int) wParam )
+            {
+        case 0x0D:
+            /* Enter.  Shift asks for a newline, which is the one thing a
+             * multiline EDIT already knows how to insert -- PM has to insert
+             * it by hand with MLM_INSERT because its MLE gives Enter to the
+             * dialog table instead (hardwspm.cpp:2103).  A bare Enter is the
+             * application's submit and never reaches the control, which is the
+             * same split PM makes on the same flag bit. */
+            if( (state & kbShift) != 0 )
+                break;
+            entrySubmit_();
+            return 0;
+        case 0x14:
+            /* Ctrl-T: the thinking blocks, folded or unfolded. */
+            if( (state & kbCtrlShift) != 0 )
+                {
+                pmToggleThinking();
+                return 0;
+                }
+            break;
+        default:
+            break;
+            }
+        break;
+        }
+
+    case WM_KEYDOWN:
+        /* The page keys, taken before the control can spend them on itself.
+         * PM takes them the same way (hardwspm.cpp:2145), and for the same
+         * reason: with the entry holding the keyboard, PgUp belongs to the
+         * transcript -- a user paging the conversation does not mean to scroll
+         * a prompt that is showing one line of it.  The strip's own text is
+         * reachable by the wheel and the arrows.
+         *
+         * Enter is deliberately not taken here.  WM_CHAR is the authoritative
+         * message about what was typed, and taking the same Enter at both
+         * layers is how one keystroke becomes two turns. */
+        if( wParam == VK_PRIOR )
+            {
+            pmTranscriptPage( -1 );
+            return 0;
+            }
+        if( wParam == VK_NEXT )
+            {
+            pmTranscriptPage( 1 );
+            return 0;
+            }
+        break;
+
+    case kWMMouseWheel:
+        /* The wheel over the field belongs to the transcript.  PM's entry has no
+         * scroll bar and its wheel rolls the conversation (the wheel-lines
+         * setting), and the same hand here means the same gesture in the same
+         * place on both fronts: the message comes to the child because the child
+         * is what is under the pointer, and the frame is where this front's wheel
+         * handler lives.  lParam is screen space on both, which is the one thing
+         * that makes forwarding it intact correct. */
+        if( gWin != 0 )
+            return SendMessage( gWin, msg, wParam, lParam );
+        break;
+
+    default:
+        break;
+        }
+    /* No procedure to call back means the subclass never landed, in which case
+     * this is an ordinary EDIT and the control's own default is the right
+     * answer.  CallWindowProc with a null address is not.  The cast is the
+     * SDK's: this winuser.h declares lpPrevWndFunc as a bare `int (CALLBACK *)()`
+     * rather than as the window procedure it names (measured: "Cannot convert
+     * ... to 'int (__stdcall *)()'" from the compiler), and FARPROC is that
+     * bare type under its usual name. */
+    if( gEntryOld == 0 )
+        return DefWindowProc( hWnd, msg, wParam, lParam );
+    return CallWindowProc( (FARPROC) gEntryOld, hWnd, msg, wParam, lParam );
+}
+
+/* One line of the strip, in window pixels: the text line, the margin the control
+ * keeps around it, and the edge the window wears.
+ *
+ * Asked rather than looked up.  PM had to fall back on a toolkit sample because
+ * Watcom's headers carry no SV_CYENTERFIELD (hardwspm.cpp:3324); the Windows
+ * answer is the control's own geometry, with one judgement in it.
+ *
+ * The edge is arithmetic on two rectangles and cannot be wrong: window height
+ * minus client height, 4 px for the sunken edge this control wears (SM_CYEDGE is 2
+ * and it is drawn twice).  The margin inside the client area is where the
+ * judgement is: EM_GETRECT's vertical answer at a client height of 48 reported a
+ * rectangle ending at 40, and that 8 px at the bottom is not padding the control
+ * needs -- it is room it has and is not using, at that height.  Its horizontal
+ * answer is a requirement: 1 px at each side, the gap it leaves between the text
+ * and what it draws in.  A line of text wants the same gap above and below for
+ * the same reason, so the margin is taken from the horizontal answer, which is
+ * why the control is given a real width before it is asked anything. */
+static void measureEntryHeight( void )
+{
+    RECT wr, cr, fr;
+    LONG border;
+    int margin, h;
+
+    gEntryH1 = gEntryLineH;           // the floor: a line, whatever else fails
+    if( GetWindowRect( gEntryWnd, &wr ) == 0
+        || GetClientRect( gEntryWnd, &cr ) == 0 )
+        {
+        winuiLog( "entry: no geometry, error %lu: one line is %d px\n",
+                (unsigned long) GetLastError(), gEntryH1 );
+        return;
+        }
+    border = ( wr.bottom - wr.top ) - ( cr.bottom - cr.top );
+    if( border < 0 )
+        border = 0;
+    if( credibleRect_( &fr ) )
+        margin = (int) fr.left;
+    else
+        {
+        margin = 1;
+        winuiLog( "entry: no credible formatting rectangle, error %lu: assuming a %d px margin\n",
+                (unsigned long) GetLastError(), margin );
+        }
+    if( margin < 0 || margin > 8 )
+        {
+        winuiLog( "entry: a %d px margin is not a margin: using 1\n", margin );
+        margin = 1;
+        }
+    h = gEntryLineH + 2 * margin + (int) border;
+    winuiLog( "entry: one line is %d px (text %d, margin %d each side, edge %ld)\n",
+            h, gEntryLineH, margin, (long) border );
+    if( h < gEntryLineH || h > kCellHMax * 4 )
+        {
+        winuiLog( "entry: %d px is not a line's height; keeping %d\n", h,
+                gEntryH1 );
+        return;
+        }
+    gEntryH1 = h;
+}
+
+/* The field itself: a multiline EDIT, a child of the frame, outside the grid.
+ *
+ * The style list is PM's (hardwspm.cpp:1444: MLS_WORDWRAP | MLS_BORDER over a
+ * WS_TABSTOP, and no scroll bar).  ES_MULTILINE is the EDIT's word for the
+ * wrapping control; ES_WANTRETURN is what lets Shift+Enter put a newline in the
+ * text rather than ending up as a default-button click; WS_EX_CLIENTEDGE is the
+ * sunken edge MLS_BORDER asks for.
+ *
+ * No WS_VSCROLL, which is worth a line because it is the style a Windows
+ * programmer would reach for first: that style is not "may scroll" but "wears a
+ * scroll bar", and a bar is what PM's field does not have -- one line tall, it
+ * would be a bar taller than the text it scrolls, taking 17 pixels of the width
+ * the message is typed in.  ES_AUTOVSCROLL alone is the pattern PM has: the
+ * control keeps the caret in what is showing, and growth is what the strip does
+ * with its own height instead.
+ *
+ * EM_LIMITTEXT is the control's own word for PM's MLM_SETTEXTLIMIT; dialogs.cpp
+ * has been using this spelling of it against this SDK since the settings box. */
+static void makeEntryField( HWND parent )
+{
+    RECT pr;
+
+    /* A real width at birth, because the height measurement below asks the
+     * control for the rectangle its text lives in, and a control one pixel wide
+     * answers about a layout it is not going to have. */
+    pr.left = pr.top = pr.right = pr.bottom = 0;
+    GetClientRect( parent, &pr );
+    gEntryWnd = CreateWindowExW( WS_EX_CLIENTEDGE, L"EDIT", 0,
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                                   | ES_MULTILINE | ES_WANTRETURN
+                                   | ES_AUTOVSCROLL,
+                                 0, 0, pr.right - pr.left,
+                                 (LONG) ( 4 * gEntryLineH ),
+                                 parent, (HMENU) (long) kEntryCtl,
+                                 gInstance, 0 );
+    if( gEntryWnd == 0 )
+        {
+        winuiLog( "entry: no field, error %lu: this window cannot be typed into\n",
+                (unsigned long) GetLastError() );
+        gEntryH = 0;
+        gEntryH1 = 0;
+        return;
+        }
+    /* The cell's font, which is what makes one line of this field the same
+     * height as one row of the page above it. */
+    SendMessageW( gEntryWnd, WM_SETFONT, (WPARAM) gFont, TRUE );
+    SendMessageW( gEntryWnd, EM_LIMITTEXT, (WPARAM) kEntryMaxChars, 0 );
+    measureEntryFont();
+    measureEntryHeight();
+
+    /* The order matters and is the whole of a subclass: keep the procedure the
+     * control had, then take its place.  SetWindowLong answers with the
+     * previous value, so a zero from it is the failure, not the swap. */
+    gEntryOld = (WNDPROC) GetWindowLong( gEntryWnd, GWL_WNDPROC );
+    if( gEntryOld == 0 )
+        winuiLog( "entry: no window procedure to keep, error %lu: the field is "
+                "unsubclassed and Enter belongs to the control\n",
+                (unsigned long) GetLastError() );
+    else if( SetWindowLong( gEntryWnd, GWL_WNDPROC, (LONG) entryProc ) == 0 )
+        {
+        winuiLog( "entry: subclassing failed, error %lu: Enter belongs to the "
+                "control\n", (unsigned long) GetLastError() );
+        gEntryOld = 0;
+        }
+}
+
+/* The kit's keysToPage, in the shape PM's answers (hardwspm.cpp:2962): the
+ * entry field owns the keys on the main screen; while a tvision dialog runs,
+ * its keys belong to the window the frame's own procedure answers for, or the
+ * dialog starves.  The focus moves only at the transitions, so nothing yanks
+ * the caret out from under a user mid-dialog.
+ *
+ * On this front "the page window" is the frame: the grid is not a child, it is
+ * the client area, and winProc is what turns its WM_CHAR into a tvision event. */
+extern "C" void winuiKeysToPageKit( int on )
+{
+    if( gWin == 0 )
+        return;
+    if( on )
+        {
+        if( ++gKeysOnPage == 1 )
+            {
+            winuiLog( "keys: to the page (dialog 1)\n" );
+            SetFocus( gWin );
+            }
+        }
+    else
+        {
+        if( gKeysOnPage > 0 )
+            --gKeysOnPage;
+        if( gKeysOnPage == 0 )
+            {
+            winuiLog( "keys: back to the entry\n" );
+            if( gEntryWnd != 0 )
+                SetFocus( gEntryWnd );
+            }
+        }
+}
+
+//
 // The window procedure.
 //
 
@@ -1163,14 +1774,20 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
         frameW = frame.right - frame.left;
         frameH = frame.bottom - frame.top;
         mmi->ptMinTrackSize.x = (LONG) kMinCols * gCellW + frameW;
-        /* The band is part of "too small" for the same reason it is part of the
-         * grid's height: the client area has to hold kMinRows rows *and* the
-         * sentence under them.  Leaving it out would let the window manager
-         * resize to a client area where gridFor clamps the rows up and the band
-         * covers the last row -- two definitions of the minimum again. */
-        mmi->ptMinTrackSize.y = (LONG) kMinRows * gCellH + gBandH + frameH;
+        /* Both strips are part of "too small" for the same reason they are part
+         * of the grid's height: the client area has to hold kMinRows rows *and*
+         * the sentence under them *and* the field to type the next message in.
+         * Leaving either out would let the window manager resize to a client
+         * area where gridFor clamps the rows up and the chrome covers the last
+         * row -- two definitions of the minimum again. */
+        mmi->ptMinTrackSize.y = (LONG) kMinRows * gCellH + gBandH + gEntryH
+                                + frameH;
         mmi->ptMaxTrackSize.x = (LONG) kMaxCols * gCellW + frameW;
-        mmi->ptMaxTrackSize.y = (LONG) kMaxRows * gCellH + frameH;
+        /* The strip rides the maximum too: at the tallest the window goes, the
+         * entry field must still be able to reach its cap, or "grow to N lines"
+         * stops meaning anything for a user who maximises. */
+        mmi->ptMaxTrackSize.y = (LONG) kMaxRows * gCellH + gBandH + gEntryH
+                                + frameH;
         return 0;
         }
 
@@ -1192,8 +1809,42 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
              * grid has not changed -- and a window that gets wider without
              * gaining a row still has a band to stretch. */
             positionStatusBand( rc.right - rc.left, rc.bottom - rc.top );
+            positionEntry( rc.right - rc.left, rc.bottom - rc.top );
+            /* A narrower window wraps the same text over more lines, so the
+             * strip asks the question again -- the width the last count was
+             * taken over is the number that changed, not the text.  It costs a
+             * handful of GetTextExtentPoint32 calls per resize step, and the
+             * strip is never left one line short of its own text. */
+            entryChanged_();
             }
         return 0;
+
+    case WM_COMMAND:
+        /* One notification from one child: the field's text is different, and
+         * its height may be the thing that has to follow.
+         *
+         * Which ways of changing the text produce that notification is measured,
+         * not assumed (tools/bcc/probe_entry_rect.cpp): typed characters do, and
+         * EM_REPLACESEL does -- which is what a Ctrl-V inside the control uses --
+         * and WM_SETTEXT does not, in either direction, not even when the string
+         * it is given is different.  Every path a user takes to change this field
+         * is one of the first two, so the fast path covers the front.  What it
+         * does not cover is a program setting the text with WM_SETTEXT or
+         * SetWindowText from inside this process, and the rule that follows is
+         * stated where the only such caller lives (entrySubmit_, which clears the
+         * field and asks for the recount itself rather than waiting for a
+         * notification that was measured not to come).
+         *
+         * The id is accepted alongside the handle: the handle is what this SDK
+         * sends and what the documentation says, and a listener that insists on
+         * one of two ways of being addressed is a listener that misses messages. */
+        if( gEntryWnd != 0 && HIWORD( wParam ) == EN_CHANGE
+            && ( (HWND) lParam == gEntryWnd || LOWORD( wParam ) == kEntryCtl ) )
+            {
+            entryChanged_();
+            return 0;
+            }
+        return DefWindowProc( hWnd, msg, wParam, lParam );
 
     case WM_CTLCOLORSTATIC:
         /* The band wears the frame's colors: an OS/2 status strip wears
@@ -1209,6 +1860,18 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
         return DefWindowProc( hWnd, msg, wParam, lParam );
 
     case WM_SETFOCUS:
+        /* The keyboard belongs to the entry field whenever a tvision modal is
+         * not holding it over the page.  That includes the case this window
+         * gets most: a click anywhere on the grid activates the frame, and the
+         * answer to "where do my keys go" is the field the message is typed in,
+         * not a window that draws cells.  It is also what puts the keys back
+         * when a native dialog closes and the dialog manager hands focus to the
+         * owner window rather than to the owner window's child. */
+        if( gEntryWnd != 0 && gKeysOnPage == 0 )
+            {
+            SetFocus( gEntryWnd );
+            return 0;
+            }
         gFocused = True;
         makeCaret();
         return 0;
@@ -1300,6 +1963,9 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
         gClosedMs = GetTickCount();
         gCaretMade = False;      // the caret died with the window
         gStatusWnd = 0;          // and the band with it: it was a child
+        gEntryWnd = 0;           // the same for the field, and for the
+        gEntryOld = 0;           //   procedure kept to answer for it
+        gKeysOnPage = 0;         // nothing is holding the keyboard any more
         if( gWin == hWnd )
             gWin = 0;
         gWinUp = False;
@@ -1389,6 +2055,22 @@ THardwareInfo::THardwareInfo() noexcept
      * window would either steal the last row or hang off the bottom, and the
      * first thing the application would see is a screen one row short. */
     measureStatusBand();
+    /* The entry field's plan is the same argument one strip up: the height it
+     * will take has to be known before the client area is asked for, or the
+     * field either steals the last row of the grid or hangs off the bottom.
+     *
+     * One number is not knowable yet -- the room the control keeps around its
+     * text, which is only answerable with the control existing.  Everything else
+     * is: the field is given the cell's own font, so one line of it is gCellH by
+     * construction rather than by hope.  So the plan is one text line plus the
+     * two edges a sunken control wears, and the window is corrected to the
+     * measured height below before it is ever shown.  The plan can err by the
+     * control's internal padding, one or two pixels at most, and the correction
+     * pays for it; what it cannot do is leave the client area holding fewer rows
+     * than the grid was computed with, because the rows asked for are rows the
+     * client area holds and the strip's pixels come on top of them. */
+    gEntryLineH = gCellH;
+    gEntryH = gEntryLineH + 2 * (int) GetSystemMetrics( SM_CYEDGE );
 
     memset( &wc, 0, sizeof wc );
     /* CS_HREDRAW | CS_VREDRAW: until a resize changes the grid, every pixel of
@@ -1420,12 +2102,12 @@ THardwareInfo::THardwareInfo() noexcept
     want.left = 0;
     want.top = 0;
     want.right = (LONG) gCols * gCellW;
-    want.bottom = (LONG) gRows * gCellH + gBandH;
+    want.bottom = (LONG) gRows * gCellH + gBandH + gEntryH;
     AdjustWindowRect( &want, style, FALSE );
-    winuiLog( "asking for %ldx%ld client (%ldx%ld window) for a %dx%d grid and a %d px band\n",
-            (long) (gCols * gCellW), (long) (gRows * gCellH + gBandH),
+    winuiLog( "asking for %ldx%ld client (%ldx%ld window) for a %dx%d grid, a %d px band and a %d px entry\n",
+            (long) (gCols * gCellW), (long) (gRows * gCellH + gBandH + gEntryH),
             (long) (want.right - want.left), (long) (want.bottom - want.top),
-            (int) gCols, (int) gRows, gBandH );
+            (int) gCols, (int) gRows, gBandH, gEntryH );
 
     gWin = CreateWindow( "atui", "atui", style,
                          CW_USEDEFAULT, CW_USEDEFAULT,
@@ -1448,6 +2130,30 @@ THardwareInfo::THardwareInfo() noexcept
      * status() then has nowhere to go but the log, which is what a front without
      * a status area has always done. */
     makeStatusBand( gWin );
+    /* The field next, for the same reason the band comes before the grid: its
+     * height is what gridFor takes off the client area, so the grid the rest of
+     * this constructor computes is the grid the window is wearing. */
+    makeEntryField( gWin );
+    if( gEntryWnd != 0 && gEntryH1 != gEntryH )
+        {
+        /* The plan was wrong by a couple of pixels, and the window says so and
+         * pays for it -- before ShowWindow, so nobody watches it happen.  A
+         * client area that is the grid plus the chrome is the one definition of
+         * the window's size this driver has; leaving the difference behind
+         * would put it in the gap between the transcript and the strip, where
+         * it reads as a line nobody drew. */
+        const LONG d = (LONG) gEntryH1 - (LONG) gEntryH;
+        RECT wr;
+
+        winuiLog( "entry: planned %d px, the control says %d: the window is %s %ld px\n",
+                gEntryH, gEntryH1, d > 0 ? "grown" : "shrunk",
+                (long) ( d > 0 ? d : -d ) );
+        gEntryH = gEntryH1;
+        if( GetWindowRect( gWin, &wr ) != 0 )
+            SetWindowPos( gWin, 0, 0, 0, wr.right - wr.left,
+                          ( wr.bottom - wr.top ) + d,
+                          SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE );
+        }
     measureGrid( gWin );
     if( !ensureShadow() )
         winuiLog( "no shadow for a %dx%d grid: nothing can be drawn\n",
@@ -1478,9 +2184,19 @@ THardwareInfo::THardwareInfo() noexcept
         pmDialogsInstall();
     GetClientRect( gWin, &want );
     positionStatusBand( want.right - want.left, want.bottom - want.top );
-    winuiLog( "window: grid %dx%d cells of %dx%d, client %ldx%ld\n",
+    positionEntry( want.right - want.left, want.bottom - want.top );
+    /* The keyboard starts in the field.  WM_SETFOCUS would put it there as
+     * much as a click anywhere on the window does, and does not on this path:
+     * the frame had the focus since CreateWindow and nothing has taken it away,
+     * so a window that waits for the message is a window you have to click
+     * before you can type in. */
+    if( gEntryWnd != 0 )
+        SetFocus( gEntryWnd );
+    winuiLog( "window: grid %dx%d cells of %dx%d, client %ldx%ld, entry %d px (line %d), band %d px, keys %s\n",
             (int) gCols, (int) gRows, gCellW, gCellH,
-            (long) (want.right - want.left), (long) (want.bottom - want.top) );
+            (long) (want.right - want.left), (long) (want.bottom - want.top),
+            gEntryH, gEntryLineH, gBandH,
+            gEntryWnd != 0 ? "in the field" : "on the frame" );
 }
 
 THardwareInfo::~THardwareInfo()
