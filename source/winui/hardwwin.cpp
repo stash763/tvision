@@ -204,6 +204,21 @@ static HFONT              gUiFont     = 0;    // the band's font, not the cell's
 static HBRUSH             gBandBrush  = 0;    // the frame's own color, see WM_CTLCOLORSTATIC
 static char               gStatusText[ kStatusMax ] = "atui";
 
+/* The message `entrydrive grid' posts when it wants to know what the window is
+ * showing, and the number it was registered under.  0 until registered.
+ *
+ * Why the front needs to be asked at all: nothing outside this process can read
+ * the transcript on the Windows target.  PrintWindow answered TRUE for the frame
+ * and painted a bitmap of one distinct colour, measured -- the grid is
+ * ExtTextOut'd from the shadow, so no part of it lives in an object the system
+ * can draw on request -- and BC5 has no oleacc.h to ask MSAA instead.  The band
+ * is a static and its text is readable, which is how the pass logs have been
+ * quoting `band bytes'; the grid is not, so its only reader is the process that
+ * holds it.  A registered message is the smallest door: the string is the same
+ * in both programs, and to any window that never heard of it the message is
+ * simply unknown and falls through to DefWindowProc. */
+static UINT               gDumpMsg    = 0;
+
 /* The entry field, the strip between the grid and the band, and the owner of
  * the keyboard on the main screen.
  *
@@ -2326,6 +2341,49 @@ extern "C" void winuiSessionsMenuChangedKit( void )
         }
 }
 
+/* The grid as the shadow holds it, written to the log a row at a time.
+ *
+ * What the window is showing, in the only place anything can read it from
+ * outside: see gDumpMsg for why the front has to be asked, PrintWindow's empty
+ * success on the target, and the absence of MSAA in this SDK.
+ *
+ * Trailing blanks are cut and every non-printing byte becomes a dot, because the
+ * point of the line is to be read by a person comparing two hosts, and the
+ * attributes are already measurable where they are set: this prints what the
+ * application believes it said, not a dump of memory.  Nothing here takes a
+ * lock or reenters the application: the message arrives on the application's own
+ * thread, between its own pumps, which is also why the shadow cannot be half
+ * written while it is being read. */
+static void dumpGrid( const char *why )
+{
+    char line[ 160 ];
+    size_t r;
+
+    winuiLog( "grid %s: %ux%u shadow, %u of it dirty\n", why,
+            (unsigned) gShadowCols, (unsigned) gShadowRows, gDirtyCount );
+    if( gShadowCh == 0 || gShadowCols == 0 || gShadowRows == 0 )
+        return;
+
+    for( r = 0; r < gShadowRows; ++r )
+        {
+        const size_t base = r * gShadowCols;
+        size_t end = gShadowCols;
+        size_t i;
+
+        while( end > 0 && gShadowCh[ base + end - 1 ] == ' ' )
+            --end;
+        if( end == 0 )
+            continue;
+        for( i = 0; i < end && i < sizeof line - 1; ++i )
+            {
+            const uchar c = gShadowCh[ base + i ];
+            line[ i ] = ( c >= 32 && c < 127 ) ? (char) c : '.';
+            }
+        line[ i ] = 0;
+        winuiLog( "grid row %2d |%s|\n", (int) r, line );
+        }
+}
+
 //
 // The window procedure.
 //
@@ -2335,6 +2393,17 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
     /* See winuiTraceFrameMessages: only spoken while a native dialog is up. */
     if( gTraceFrame )
         winuiLog( "frame msg %04X wParam %lX\n", msg, (unsigned long) wParam );
+
+    /* `entrydrive grid': the one request from outside that this front answers by
+     * saying what it holds.  Not a `case': a registered message is a number
+     * learned at run time and C++ will not put one in a label.  Anything this
+     * does not recognise still falls through to DefWindowProc at the bottom,
+     * including any other window's idea of what that number might mean. */
+    if( gDumpMsg != 0 && msg == gDumpMsg )
+        {
+        dumpGrid( "asked" );
+        return 0;
+        }
 
     switch( msg )
         {
@@ -2777,6 +2846,22 @@ THardwareInfo::THardwareInfo() noexcept
     platform = plWinNT;
 
     gInstance = GetModuleHandle( 0 );
+
+    /* The name `entrydrive grid' posts, learned here rather than guessed by both
+     * sides.  RegisterWindowMessageA is the name this SDK has: BC5's winuser.h
+     * declares RegisterWindowMessageA/W and nothing else of the kind (grep of the
+     * whole INCLUDE tree for RegisterClipboardMessage finds the name nowhere),
+     * and that matters because in later SDKs RegisterClipboardMessage is not a
+     * call at all but the fixed constant WM_USER+501 -- 0x05F5, printed by
+     * msgprobe.c -- so a program using the old name and a program using the new
+     * one would be speaking two different messages while both looked correct.
+     * Registered numbers are allocated per session, and the same string is the
+     * same number: measured on wine, two calls answered 0xC02D and a string one
+     * character longer answered 0xC02E, with WM_USER at 0x0400 to show the range.
+     * A failure is not fatal: the verb says so and the front never sees it. */
+    gDumpMsg = RegisterWindowMessageA( "atui.dumpgrid" );
+    winuiLog( "grid: the reader answers message 0x%04X%s\n",
+            (unsigned) gDumpMsg, gDumpMsg == 0 ? " (registration failed: no grid dump)" : "" );
 
     /* Font first, grid second, window third -- and that order is load bearing.
      * The first version asked for the grid and then measured the font, which
