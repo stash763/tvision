@@ -205,7 +205,15 @@ END
    front leaves the rows in the store's order, so a row is its index; the row's text is
    compared whole with the string this front paints at that index, as a check that the
    list and the store still agree, and nothing is parsed out of the display.  Keeping
-   the rows unsorted is also what lets "the row you were on" survive a refill. */
+   the rows unsorted is also what lets "the row you were on" survive a refill.
+
+   The checkbox carries the template's only mnemonic, on the letter PM gives it
+   (`~Resend thinking in history', atuipm.rc 904).  The verbs down the right edge stay
+   letterless here as they are letterless there -- New, Delete, Make active and Refresh
+   are four stops in a column Tab walks, and PM hands no letter to any of them.  A
+   letter invented for this front alone would leave the two hosts spelling one dialog
+   two ways, which is the thing the templates exist to avoid; and Refresh in particular
+   has nowhere to go, since with &Resend taken Alt+R already belongs to the checkbox. */
 DLG_PROVIDERS DIALOG DISCARDABLE 0, 0, 300, 244
 STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "atui - Providers"
@@ -235,7 +243,7 @@ BEGIN
     EDITTEXT IDC_PROV_TEMP,                    208, 130, 49, 12,
                                                    ES_AUTOHSCROLL
 
-    AUTOCHECKBOX "Resend thinking in history", IDC_PROV_RESEND,
+    AUTOCHECKBOX "&Resend thinking in history", IDC_PROV_RESEND,
                                                  10, 148, 200, 10, WS_TABSTOP
 
     LTEXT   "Available models", -1,                7, 164, 110, 9
@@ -266,7 +274,13 @@ END
    here, and a keyboard user who cannot reach the list can reach Switch and be told
    no, forever.  Both top lines carry SS_ENDELLIPSIS because a session title is
    whatever the first message's first line was, and a header whose tail is a pixel
-   of ellipsis still says which conversation is current. */
+   of ellipsis still says which conversation is current.
+
+   New, Rename and Delete carry the letters PM's 907 gives them (`~New', `~Rename',
+   `~Delete'), which is the whole of the mnemonic story in this dialog: Switch is IDOK
+   and Escape is the refusal, so the two ends of the keyboard already work without
+   being named, and the three letters are unique among the controls here -- which is
+   what a mnemonic has to be before it can be trusted to mean one thing. */
 DLG_SESSIONS DIALOG DISCARDABLE 0, 0, 300, 208
 STYLE DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "atui - Sessions"
@@ -281,9 +295,9 @@ BEGIN
     LTEXT   "Title:", -1,                           7, 158,  30, 9
     EDITTEXT IDC_SESS_TITLE,                       42, 156, 251, 12,
                                                    ES_AUTOHSCROLL | WS_GROUP
-    PUSHBUTTON "New", IDC_SESS_NEW,                 7, 176,  48, 15, WS_GROUP
-    PUSHBUTTON "Rename", IDC_SESS_RENAME,          59, 176,  56, 15
-    PUSHBUTTON "Delete", IDC_SESS_DELETE,         119, 176,  52, 15
+    PUSHBUTTON "&New", IDC_SESS_NEW,               7, 176,  48, 15, WS_GROUP
+    PUSHBUTTON "&Rename", IDC_SESS_RENAME,        59, 176,  56, 15
+    PUSHBUTTON "&Delete", IDC_SESS_DELETE,       119, 176,  52, 15
     DEFPUSHBUTTON "Switch", IDOK,                 175, 176,  54, 16, WS_GROUP
     PUSHBUTTON "Cancel", IDCANCEL,                233, 176,  60, 16
 END
