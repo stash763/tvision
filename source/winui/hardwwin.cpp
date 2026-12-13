@@ -1662,7 +1662,15 @@ static LRESULT CALLBACK entryProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lPar
      * bare type under its usual name. */
     if( gEntryOld == 0 )
         return DefWindowProc( hWnd, msg, wParam, lParam );
+#if defined( __WATCOMC__ )
+    /* Watcom's winuser.h declares the first parameter as WNDPROC, not as the
+     * bare FARPROC that BC5's header uses, so gEntryOld needs no cast there and
+     * the SDK cast becomes an argument mismatch (E473, measured 2026-12-13).
+     * Same address, same call; only the header's spelling differs. */
+    return CallWindowProc( gEntryOld, hWnd, msg, wParam, lParam );
+#else
     return CallWindowProc( (FARPROC) gEntryOld, hWnd, msg, wParam, lParam );
+#endif
 }
 
 /* One line of the strip, in window pixels: the text line, the margin the control
@@ -3570,11 +3578,24 @@ BOOL THardwareInfo::requestClipboardText( void (&accept)( TStringView ) ) noexce
 /* GetTickCount is 32-bit and wraps after 49.7 days -- which is why this compiler
    is offered uint32_t (hardware.h: the Borland spelling, with no wider type
    declared).  The same wrap the console front has; the arithmetic that uses it is
-   duration arithmetic, which survives a wrap when it is a subtraction. */
+   duration arithmetic, which survives a wrap when it is a subtraction.
+
+   The spelling is behind the same #if as the header's, because the header's
+   `#else` branch (uint64_t noexcept) is what Watcom sees -- v2 does not define
+   __BORLANDC__, and defining the Borland shape next to that declaration is
+   E385, an overload with a different return type (measured 2026-12-13).  Same
+   GetTickCount under both; the /55 in getTickCount() is 32 bits either way. */
+#if defined( __BORLANDC__ )
 uint32_t THardwareInfo::getTickCountMs()
 {
     return GetTickCount();
 }
+#else
+uint64_t THardwareInfo::getTickCountMs() noexcept
+{
+    return GetTickCount();
+}
+#endif
 
 uint32_t THardwareInfo::getTickCount() noexcept
 {
