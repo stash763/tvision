@@ -58,8 +58,19 @@ ushort THardwareInfo::biosSel;
    it is C++11 (`using` aliases, constexpr) and both stop at C++98 -- so a legacy
    Windows console image has always had exactly one possible driver, this one.  It
    is also the driver the Windows GUI image does not use: that one is
-   source/winui/hardwwin.cpp, and ATUI_WINUI is what keeps the two apart. */
-#if defined( __BORLANDC__ ) || defined( __WATCOMC__ )
+   source/winui/hardwwin.cpp, and ATUI_WINUI is what keeps the two apart.
+
+   `__NT__` on the Watcom half is not decoration, and it is this file's own trap
+   rather than hardware.h's.  __FLAT__ -- the guard one level up -- is defined for
+   BOTH Watcom targets (macro dump: -bt=nt gives __NT__ _WIN32 __FLAT__, -bt=os2
+   gives __OS2__ __FLAT__), so a guard that named the compiler alone compiled this
+   Win32 front into the OS/2 build as well, where the OS/2 headers declare none of
+   it: 21 errors, starting `symbol 'GetModuleHandle' has not been declared` and
+   `STD_INPUT_HANDLE has not been declared`, measured on the file in the tree.  The
+   Borland half stays unqualified because BC5 builds this for Win32 and defines no
+   __NT__ -- testing it there would switch BC5's own console front off. */
+#if defined( __BORLANDC__ ) || \
+    ( defined( __WATCOMC__ ) && defined( __NT__ ) )
 
 #ifdef __BORLANDC__
 #define INT10   { __emit__( 0xCD ); __emit__( 0x10 ); }
@@ -506,7 +517,7 @@ uint64_t THardwareInfo::getTickCountMs() noexcept
     return GetTickCount();
 }
 
-#endif  // __BORLANDC__ || __WATCOMC__
+#endif  // __BORLANDC__ || ( __WATCOMC__ && __NT__ )
 
 uint32_t THardwareInfo::getTickCount() noexcept
 {
