@@ -277,6 +277,12 @@ public:
     static Boolean _NEAR mouseReverse;
 
     static void setPasteText( TStringView ) noexcept;
+    // Tells the queue that this terminal delimits its own pastes: a
+    // bracketed-paste marker (CSI 200 ~) has arrived, so the terminal, and not
+    // this queue, decides which keystrokes were pasted. Until one has been
+    // seen there is nothing but timing to go by, and the queue infers a paste
+    // from a burst of keystrokes -- which is wrong for anybody who types fast.
+    static void noteDelimitedPaste() noexcept;
 
 private:
 
@@ -323,6 +329,7 @@ private:
     static size_t _NEAR keyEventCount;
     static size_t _NEAR keyEventIndex;
     static Boolean _NEAR pasteState;
+    static Boolean _NEAR delimitedPaste;
 };
 
 inline void TEvent::getMouseEvent() noexcept

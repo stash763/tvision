@@ -1,4 +1,5 @@
 #define Uses_TKeys
+#define Uses_TEventQueue    // TEventQueue::noteDelimitedPaste
 #include <tvision/tv.h>
 
 #include <internal/termio.h>
@@ -602,7 +603,14 @@ ParseResult TermIO::parseCSIKey(const CSIData &csi, TEvent &ev, InputState &stat
             case 32: ev.keyDown = {{kbShiftF8}, kbShift}; break;
             case 33: ev.keyDown = {{kbShiftF9}, kbShift}; break;
             case 34: ev.keyDown = {{kbShiftF10}, kbShift}; break;
-            case 200: state.bracketedPaste = true; return Ignored;
+            case 200:
+                // The start of a bracketed paste. The event queue is told as
+                // well: having seen one marker, this terminal delimits its
+                // pastes, so inferring one from how fast keystrokes arrive
+                // would only mistake typing for a paste.
+                state.bracketedPaste = true;
+                TEventQueue::noteDelimitedPaste();
+                return Ignored;
             case 201: state.bracketedPaste = false; return Ignored;
             default: return Rejected;
         }

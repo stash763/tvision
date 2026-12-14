@@ -65,6 +65,15 @@ TEvent _NEAR TEventQueue::keyEventQueue[ minPasteEventCount ] = { {0} };
 size_t _NEAR TEventQueue::keyEventCount = 0;
 size_t _NEAR TEventQueue::keyEventIndex = 0;
 Boolean _NEAR TEventQueue::pasteState = False;
+Boolean _NEAR TEventQueue::delimitedPaste = False;
+
+void TEventQueue::noteDelimitedPaste() noexcept
+{
+    delimitedPaste = True;
+    // A paste that was inferred before the terminal identified itself is over
+    // with; from here on the driver marks the paste text and nothing does.
+    pasteState = False;
+}
 
 TEventQueue::TEventQueue() noexcept
 {
@@ -388,7 +397,19 @@ void TEventQueue::getKeyOrPasteEvent( TEvent &ev ) noexcept
             }
         // If we receive at least X consecutive text events, then this is
         // the beginning of a paste event.
-        if( keyEventCount == minPasteEventCount && firstNonText == minPasteEventCount )
+        //
+        // Only for terminals that never said where their pastes begin. A
+        // terminal that does -- it has sent us a bracketed-paste marker at
+        // least once -- marks its own text, and this rule would then mark
+        // ordinary fast typing as well: three characters and a return arriving
+        // in one read is what a quick typist, an ssh link with a coalesced
+        // packet, or a keyboard's auto-repeat produces, and the return, being
+        // part of the "paste", is delivered as text and never submits
+        // anything. Measured on the ncurses front: "AAA burst\n" in one write
+        // sat in the input line; typed with a gap, it went.
+        if( !delimitedPaste
+            && keyEventCount == minPasteEventCount
+            && firstNonText == minPasteEventCount )
             pasteState = True;
         if( pasteState )
             for( int i = 0; i < min(keyEventCount, firstNonText); ++i )
