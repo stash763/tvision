@@ -15,6 +15,7 @@
 #define Uses_TButton
 #define Uses_TDrawBuffer
 #define Uses_TEvent
+#define Uses_TKeys
 #define Uses_TRect
 #define Uses_TGroup
 #define Uses_opstream
@@ -214,10 +215,23 @@ void TButton::handleEvent( TEvent& event )
             break;
 
         case evKeyDown:
+            // A button answers its hot key when the key is an Alt chord, and
+            // only then.  The Borland rule this file inherited also answered the
+            // *bare* letter during the group's post-process pass -- TGroup runs
+            // every child with phase phPostProcess after the focused view has
+            // declined a key -- which for an application whose dialogs sit in
+            // front of a text field means that ordinary typing presses buttons.
+            // Measured in atui with the confirmation box up: a bare 'r' pressed
+            // "Remember", approving AND remembering a shell command nobody had
+            // agreed to; the same rule puts "Restore" (which overwrites a file
+            // without asking again) on a bare 'r' and "Discard" on a bare 'd' in
+            // the undo box.  The Alt spelling is what the box tells the user, so
+            // make it the only spelling; Tab and Space still reach every button
+            // without an Alt key.
             if( event.keyDown.keyCode != 0 &&
                 ( event.keyDown.keyCode == getAltCode(c) ||
-                  ( owner->phase == phPostProcess &&
-                    c != 0 &&
+                  ( c != 0 &&
+                    ( event.keyDown.controlKeyState & kbAltShift ) != 0 &&
                     c == (char) toupper(event.keyDown.charScan.charCode)
                   ) ||
                   ( (state & sfFocused) != 0 &&
