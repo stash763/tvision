@@ -203,8 +203,31 @@ inline THardwareInfo::PlatformType THardwareInfo::getPlatform() noexcept
    it is a console one, and a translation unit compiled without the mark would
    inline a console call and link cleanly against a windowed driver it never
    asked.  One front per image, chosen once, is the same rule the build enforces
-   by putting exactly one driver object in the link.  */
-#if defined( __BORLANDC__ ) && !defined( ATUI_WINUI )
+   by putting exactly one driver object in the link.
+
+   Two compilers answer them this way, not one: Borland's, and Open Watcom
+   building for NT.  The reason they share rather than each having a copy is that
+   the API underneath is the same Win32 console API -- these ten are
+   FillConsoleOutput*, VirtualAlloc, SetConsoleMode and a GetConsoleScreenBufferInfo.
+   Writing them twice would be ten more places where the two Windows console images
+   can disagree about what a screen write costs, and nothing about the second
+   compiler requires that.  What the two do not share is the DPMI32 host detection
+   and INT 10, and those are behind __BORLANDC__ in source/tvision/hardwrvr.cpp,
+   which is where the rest of the front lives.
+
+   `__NT__` is load-bearing and not decoration.  Open Watcom builds this library
+   for OS/2 too, and a guard without it would put these Win32 console bodies inside
+   an image whose driver is hardwvos2.cpp: the two would define the same ten
+   functions, one of them by inlining a call to a console API OS/2 does not have.
+   The macros do not help themselves -- __FLAT__ is set for BOTH targets (measured
+   with a macro dump: -bt=nt gives __NT__ _WIN32 __FLAT__, -bt=os2 gives __OS2__
+   __FLAT__), so the only one here that means "this image draws on a Win32 console"
+   is __NT__.
+
+   The `-w-inl` pragmas below are left alone for both: Watcom reads the line and
+   says nothing, measured, so guarding it would be bookkeeping for no diagnostic. */
+#if !defined( ATUI_WINUI ) && \
+    ( defined( __BORLANDC__ ) || ( defined( __WATCOMC__ ) && defined( __NT__ ) ) )
 // Caret functions.
 
 inline ushort THardwareInfo::getCaretSize() noexcept

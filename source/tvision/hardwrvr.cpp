@@ -45,9 +45,25 @@ ushort THardwareInfo::biosSel;
 
 #if defined( __FLAT__ )
 
-#ifdef __BORLANDC__
+/* Two compilers build this front, and the guard says so because the bodies are
+   shared rather than duplicated: Borland's, which had it from the start, and Open
+   Watcom, which links the same Win32 console API from a different compiler.  Only
+   three places in here are Borland's own -- INT 10 and the BIOS registers, the
+   DOS-extender test in the constructor, and the width of getTickCountMs()'s
+   return type, which hardware.h splits by compiler -- and each is marked where it
+   stands.  Everything else is one front with two compilers.
 
+   What this replaces for Watcom: source/platform/win32con.cpp, the modern layer's
+   console adapter.  That file cannot be compiled by either of these compilers --
+   it is C++11 (`using` aliases, constexpr) and both stop at C++98 -- so a legacy
+   Windows console image has always had exactly one possible driver, this one.  It
+   is also the driver the Windows GUI image does not use: that one is
+   source/winui/hardwwin.cpp, and ATUI_WINUI is what keeps the two apart. */
+#if defined( __BORLANDC__ ) || defined( __WATCOMC__ )
+
+#ifdef __BORLANDC__
 #define INT10   { __emit__( 0xCD ); __emit__( 0x10 ); }
+#endif
 
 static void *getModuleProc(const char *modName, const char *procName)
 {
@@ -72,10 +88,19 @@ static BOOL (WINAPI * pGetNumberOfConsoleMouseButtons)(DWORD *);
 
 THardwareInfo::THardwareInfo()
 {
+#ifdef __BORLANDC__
     if( getModuleProc("KERNEL32", "Borland32") != 0 )
         platform = plDPMI32;
     else
         platform = plWinNT;
+#else
+    /* A Watcom `-bt=nt` image is a PE32 process: the loader put it there, there is
+       no DOS extender underneath it, and so nothing to ask.  Every
+       `platform != plDPMI32` test below takes its NT branch, which is why the
+       INT 10 query in getScreenMode() is the only thing in this file that Borland
+       has and Watcom does not. */
+    platform = plWinNT;
+#endif
 
     consoleHandle[cnInput] = GetStdHandle( STD_INPUT_HANDLE );
     consoleHandle[cnOutput] = GetStdHandle( STD_OUTPUT_HANDLE );
@@ -154,16 +179,22 @@ void THardwareInfo::restoreConsole()
 
 ushort THardwareInfo::getScreenMode()
 {
-    ushort mode;
+    ushort mode = TDisplay::smCO80;    // B/W, mono not supported if running on
+                                       //   NT.  Would have to use the registry.
 
-    if( platform != plDPMI32 )      // B/W, mono not supported if running on
-        mode = TDisplay::smCO80;    //   NT.  Would have to use the registry.
-    else
+#ifdef __BORLANDC__
+    /* Under Borland's DPMI host there is no console screen buffer to read the mode
+       out of, so it has to be asked of the BIOS with INT 10,0F -- the whole reason
+       this function is not the constant above.  A Watcom PE has no such host and
+       no such query, and `platform` cannot be plDPMI32 there: see the
+       constructor. */
+    if( platform == plDPMI32 )
         {
         _AH = 0x0F;
         INT10;                      // Emit CD, 10.  Supported by DPMI server.
         mode = _AL;
         }
+#endif
 
     if( getScreenRows() > 25 )
         mode |= TDisplay::smFont8x8;
@@ -461,12 +492,21 @@ BOOL THardwareInfo::requestClipboardText( void (&accept)( TStringView ) )
     return result;
 }
 
+/* The width is hardware.h's to choose: it promises Borland a uint32_t and every
+   other compiler the uint64_t the modern layer answers with.  The definition has
+   to agree with whichever of those two it was compiled against -- under a C++98
+   compiler there is no implicit promise wide enough to paper over that, and this
+   file is the one place in the layer where the two spellings meet. */
+#ifdef __BORLANDC__
 uint32_t THardwareInfo::getTickCountMs()
+#else
+uint64_t THardwareInfo::getTickCountMs() noexcept
+#endif
 {
     return GetTickCount();
 }
 
-#endif  // __BORLANDC__
+#endif  // __BORLANDC__ || __WATCOMC__
 
 uint32_t THardwareInfo::getTickCount() noexcept
 {
