@@ -452,7 +452,26 @@ I   INT 16h;
     ev.keyDown.keyCode = _AX;
     ev.keyDown.controlKeyState = THardwareInfo::getShiftState();
 #endif
-#if defined( __BORLANDC__ )
+/* Which key events carry text, and what that text is.
+   Everything above this line is the same for both era compilers; this is where
+   the classic driver differs from every other front, and why the guard names two
+   compilers rather than one.
+
+   `keyDown.text` is what the widgets insert, and someone has to fill it.  The
+   modern front ends fill it themselves where the event is made -- termio.cpp from
+   the bytes off the terminal, win32con.cpp from the wide character Windows
+   reports -- and those two are the only producers for a gcc build, so for gcc this
+   block stays out and clobbering it would replace a UTF-8 sequence with one byte.
+   The classic driver has no producer other than this function: the Win32 console
+   hands it a KEY_EVENT_RECORD and its Unicode field is the only text there is, so
+   what it says is the ASCII char code.  Borland's compiler was the only classic
+   build upstream had, which is why the guard said so; Watcom is the second, and it
+   needs the same sentence or the prompt swallows every keystroke -- the screen
+   draws, the app waits for events, events arrive, and nothing is ever inserted,
+   which is a strange enough failure that it is worth saying what was measured: a
+   KEY_EVENT_RECORD for 'x' arriving with vk=88 scan=45 ch='x' and a screen still
+   empty four seconds later.  */
+#if defined( __BORLANDC__ ) || defined( __WATCOMC__ )
     if( ev.what == evKeyDown )
         {
         if( ' ' <= ev.keyDown.charScan.charCode &&
