@@ -255,20 +255,17 @@ inline ushort THardwareInfo::getScreenCols() noexcept
 
 #pragma option -w-inl
 
-inline void THardwareInfo::clearScreen( ushort w, ushort h ) noexcept
-{
-    COORD coord = { 0, 0 };
-    DWORD read;
-
-    FillConsoleOutputAttribute( consoleHandle[cnOutput], 0x07, w*h, coord, &read );
-    FillConsoleOutputCharacterA( consoleHandle[cnOutput], ' ', w*h, coord, &read );
-}
+/* clearScreen() and flushScreen() are not here, unlike their neighbours, and the
+   reason is the shadow in source/tvision/hardwrvr.cpp.  A driver that remembers
+   what the screen holds has to be told when the screen changes by something other
+   than a cell it wrote -- and a clear is exactly that, and a flush is the moment
+   the picture goes out.  Left inline and empty here, either one would leave the
+   shadow believing a screen it had not seen: a cleared console with a shadow full
+   of the old frame is a blank screen the program thinks it has drawn.  Both are in
+   the driver now, which is also where the OS/2 and PM fronts keep theirs, and where
+   hardwwin.cpp keeps its own pair for its own buffer. */
 
 #pragma option -w+inl
-
-inline void THardwareInfo::flushScreen() noexcept
-{
-}
 
 inline TScreenCell *THardwareInfo::allocateScreenBuffer() noexcept
 {
@@ -308,11 +305,13 @@ inline void THardwareInfo::cursorOff()
     SetConsoleMode( consoleHandle[cnInput], consoleMode & ~ENABLE_MOUSE_INPUT );
 }
 #endif // __BORLANDC__ && !ATUI_WINUI
-/* With the mark set, these ten -- getCaretSize, isCaretVisible, getScreenRows,
-   getScreenCols, clearScreen, flushScreen, allocateScreenBuffer,
-   freeScreenBuffer, cursorOn, cursorOff -- are the front's to define, next to the
-   ones every compiler leaves out of line.  hardwwin.cpp is where they are for a
-   windowed Windows image. */
+/* With the mark set, these eight -- getCaretSize, isCaretVisible, getScreenRows,
+   getScreenCols, allocateScreenBuffer, freeScreenBuffer, cursorOn, cursorOff -- are
+   the front's to define, next to the ones every compiler leaves out of line.
+   hardwwin.cpp is where they are for a windowed Windows image.  Two more belong to
+   the driver for one front in particular rather than for the mark: clearScreen() and
+   flushScreen(), which the Win32 console driver owns because it keeps the screen in
+   a shadow -- see the note where they used to be. */
 
 
 // Event functions.

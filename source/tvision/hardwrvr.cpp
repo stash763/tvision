@@ -95,6 +95,226 @@ static HANDLE (WINAPI * pGetClipboardData)(UINT);
 static BOOL (WINAPI * pEmptyClipboard)();
 static BOOL (WINAPI * pGetNumberOfConsoleMouseButtons)(DWORD *);
 
+/* The shadow of the console buffer, and the frame's worth of cells waiting to be
+   told to it.
+
+   Why this exists is a property of the classic writer rather than of this front:
+   it does not diff.  A view is drawn by filling it with background and writing the
+   text over it -- TView::drawView() -> the view's draw() -> writeChar(' ',...),
+   then writeStr() -- and TVWrite::L50 calls screenWrite() for the run whether or
+   not the cell changed.  A driver that forwards whatever it is handed therefore
+   puts *two* states on the screen for every repaint, the second of which is blank.
+   Streaming an answer is a repaint per character, which is a flicker over the
+   whole response area; and a repaint that changes nothing still costs the screen.
+   Both were measured on the Windows console image with tools/pty's stream case
+   (2026-12-14, `MODEL_REPEAT=6 MODEL_CHUNK_MS=60`): 42,220 bytes a second at the
+   terminal while an answer arrived and 2,499 bytes a second sitting idle, against
+   10,124 and 139 for the Linux front, whose driver does diff.  Nearly 4,000
+   separate writes in four seconds is the same number read the other way.
+
+   Remembering what the console holds makes a repaint cost what changed instead of
+   what was drawn, and holding the writes until the application goes looking for an
+   event collapses fill-and-text back into one state -- what reaches the screen is
+   the difference between the last frame and this one.  `hardwvos2.cpp` does exactly
+   this for OS/2, for exactly these reasons and with the same numbers quoted; and
+   `source/platform/hardware.cpp` does it for every platform with a modern driver,
+   which is why this was never visible on Linux.  This file is the last front in the
+   tree that forwarded straight through.
+
+   What is *not* guessed: a cell whose attribute is 0xFF and whose character is 0
+   means "nothing that matches this has ever been written here", and no real cell
+   collides with it because the writer never sends a NUL.  An unknown cell is sent
+   rather than suppressed, so the one direction this can be wrong in costs bytes
+   rather than pixels.  The shadow starts unknown, and every path that lets the
+   console change underneath it -- a clear, a mode change, a buffer swap -- makes it
+   unknown again.
+
+   The caret waits with the cells, for the same reason and with the same argument:
+   the frame that moved it may not be the frame that is looked at. */
+static CHAR_INFO      *gShadow      = 0;    // what the console was last told
+static uchar          *gDirty       = 0;    // 1 where the shadow is ahead of it
+static ushort          gShadowCols  = 0;
+static ushort          gShadowRows  = 0;
+static unsigned long   gDirtyCount  = 0;
+static short           gCaretX      = -1;   // <0: nothing waiting
+static short           gCaretY      = 0;
+
+static size_t shadowCells()
+{
+    return (size_t) gShadowCols * gShadowRows;
+}
+
+/* Nothing outstanding: the console holds what the shadow says, either because it
+   always did or because whatever it held has just been painted over. */
+static void forgetPending()
+{
+    if( gDirty != 0 )
+        memset( gDirty, 0, shadowCells() );
+    gDirtyCount = 0;
+    /* The caret waits with the cells, so "nothing is waiting" has to mean the caret
+       too.  Both callers are followed by a redraw that asks for a caret again -- a
+       clear is followed by the frame that clears and repaints, and a shadow that
+       changed size has no room for a position computed against the old one. */
+    gCaretX = -1;
+}
+
+/* Drop the shadow, so that the next write of any cell goes out whatever the screen
+   is believed to hold.  Used by every path that makes the console change by
+   something other than a cell this driver wrote. */
+static void forgetScreen()
+{
+    if( gShadow == 0 )
+        return;
+    for( size_t i = 0; i < shadowCells(); ++i )
+        {
+        gShadow[i].Char.AsciiChar = 0;
+        gShadow[i].Attributes = 0xFF;
+        }
+    forgetPending();
+}
+
+/* A clear by FillConsoleOutput* really does leave the buffer holding spaces in the
+   default attribute, and that is what this front's clearScreen() just wrote, so
+   recording it is not a guess.  When the caller's width is not the width of the
+   buffer the fill's linear w*h cells do not map onto rows the way the shadow is
+   indexed, and then the honest answer is to forget rather than to model it. */
+static void rememberScreenCleared( ushort w )
+{
+    if( gShadow == 0 )
+        return;
+    if( w != gShadowCols )
+        {
+        forgetScreen();
+        return;
+        }
+    for( size_t i = 0; i < shadowCells(); ++i )
+        {
+        gShadow[i].Char.AsciiChar = ' ';
+        gShadow[i].Attributes = 0x07;
+        }
+    forgetPending();                // the clear covers whatever was waiting
+}
+
+/* The shadow is as big as the screen, and the screen is not known at load time:
+   the constructor reads it, setScreenMode can change it, and a resize event makes
+   the application ask again.  So this is called before every write rather than
+   once, and changing size means dropping what was remembered -- a cell that moved
+   is not the cell that was written. */
+static Boolean ensureShadow()
+{
+    const ushort cols = THardwareInfo::getScreenCols();
+    const ushort rows = THardwareInfo::getScreenRows();
+
+    if( gShadow != 0 && gShadowCols == cols && gShadowRows == rows )
+        return True;
+
+    delete[] gShadow;
+    delete[] gDirty;
+    gShadow = new CHAR_INFO[(size_t) cols * rows];
+    gDirty = new uchar[(size_t) cols * rows];
+    gShadowCols = cols;
+    gShadowRows = rows;
+    if( gShadow == 0 || gDirty == 0 )
+        {
+        gShadow = 0;
+        gDirty = 0;
+        gShadowCols = gShadowRows = 0;
+        gDirtyCount = 0;
+        return False;
+        }
+    forgetScreen();
+    return True;
+}
+
+/* Put one run of cells on the screen.  The run comes out of the shadow, which is
+   the reason a flush can be a handful of WriteConsoleOutput calls instead of one
+   per cell the application drew.  The handle is a parameter rather than a reach into
+   the class: `consoleHandle` is private to THardwareInfo, and a driver's file-static
+   helper has no business widening that for the sake of three lines -- the member
+   functions that end this frame pass it in. */
+static void writeRun( HANDLE out, ushort x, ushort y, ushort len )
+{
+    COORD size;
+    COORD from = { 0, 0 };
+    SMALL_RECT to;
+
+    if( len == 0 )
+        return;
+    size.X = len;
+    size.Y = 1;
+    to.Left = x;    to.Top = y;
+    to.Right = x + len - 1;  to.Bottom = y;
+    WriteConsoleOutput( out, gShadow + (size_t) y * gShadowCols + x,
+                        size, from, &to );
+}
+
+/* Send what has been drawn and not yet sent, in as few writes as the screen will
+   take: one per run of changed cells, which for a line of text is one for the line
+   and one for what used to be there past its end.  This is the only place cells
+   reach the console, which is what makes a repaint that changed nothing cost
+   nothing at all.
+
+   The caret is *not* gated on there being dirty cells, and the loop is written with
+   the test in its condition rather than as an early return above the whole function
+   for that reason.  A frame that moves the caret and changes no cell is ordinary --
+   a dialog coming up hides the caret, a prompt moves it without redrawing anything
+   -- and a flush that returned for want of dirty cells would drop that request on
+   the floor, leaving the console cursor where the last written run ended.  Measured
+   the hard way: with the early return in place the pty harness reported the cursor
+   at the end of a row where the pre-shadow driver reported it inside the box.
+
+   It goes last for the same reason.  Cells move the console cursor as a side effect
+   of being written, so the order that leaves the screen showing what the frame meant
+   is cells first, caret second, whatever order the frame asked for. */
+static void flushCells( HANDLE out )
+{
+    if( gShadow == 0 )
+        return;
+    if( gShadowCols != THardwareInfo::getScreenCols()
+        || gShadowRows != THardwareInfo::getScreenRows() )
+        {
+        // A screen that changed size under a frame drawn for the old one: nothing
+        // may be written on the strength of where the old one's cells went.
+        forgetScreen();
+        return;
+        }
+
+    for( ushort y = 0; gDirtyCount != 0 && y < gShadowRows; ++y )
+        {
+        const size_t row = (size_t) y * gShadowCols;
+        ushort x = 0;
+
+        while( x < gShadowCols )
+            {
+            if( !gDirty[row + x] )
+                {
+                ++x;
+                continue;
+                }
+            const ushort start = x;
+
+            while( x < gShadowCols && gDirty[row + x] )
+                {
+                gDirty[row + x] = 0;
+                --gDirtyCount;
+                ++x;
+                }
+            writeRun( out, start, y, (ushort) ( x - start ) );
+            }
+        }
+    gDirtyCount = 0;                    // whatever the counting did, the screen is current
+
+    if( gCaretX >= 0 )
+        {
+        COORD pos;
+
+        pos.X = gCaretX;
+        pos.Y = gCaretY;
+        SetConsoleCursorPosition( out, pos );
+        gCaretX = -1;
+        }
+}
+
 // Constructor for 16-bit version is in HARDWARE.ASM
 
 THardwareInfo::THardwareInfo()
@@ -171,6 +391,10 @@ THardwareInfo::~THardwareInfo()
 {
     restoreConsole();
     CloseHandle( consoleHandle[cnOutput] );
+    delete[] gShadow;
+    delete[] gDirty;
+    gShadow = 0;
+    gDirty = 0;
 }
 
 void THardwareInfo::setUpConsole()
@@ -179,13 +403,32 @@ void THardwareInfo::setUpConsole()
         {
         pSetConsoleActiveScreenBuffer( consoleHandle[cnOutput] );
         GetConsoleScreenBufferInfo( consoleHandle[cnOutput], &sbInfo );
+        /* A different buffer is showing from this moment, and what it holds is not
+           what the shadow says the screen holds -- the shadow is the picture of the
+           buffer it was last pointed at. */
+        forgetScreen();
         }
 }
 
 void THardwareInfo::restoreConsole()
 {
+    /* The picture goes out before the screen does.  The last frame is drawn while
+       the application is still handling the event that ends it -- the runLoop does
+       not come back round to waitForEvents() on the way to the destructors -- so
+       without this, whatever that frame put on the rightmost columns stays in the
+       shadow and the user inherits a half-drawn last screen.  hardwvos2.cpp does
+       the opposite here, and correctly: that front's hand-back emits its own clear
+       and leaves the alternate screen, so nothing drawn is meant to survive, while
+       this one switches to a buffer that in the ordinary case is the very buffer
+       the shell goes on printing into. */
+    flushCells( consoleHandle[cnOutput] );
     if( pSetConsoleActiveScreenBuffer )
+        {
         pSetConsoleActiveScreenBuffer( consoleHandle[cnStartup] );
+        /* And the shadow is now describing a screen that is not the one being
+           looked at: setUpConsole() will be told when this front takes it back. */
+        forgetScreen();
+        }
 }
 
 ushort THardwareInfo::getScreenMode()
@@ -244,37 +487,68 @@ void THardwareInfo::setScreenMode( ushort mode )
         }
 
     GetConsoleScreenBufferInfo( consoleHandle[cnOutput], &sbInfo );
+    /* Whatever was waiting belongs to a screen that no longer exists: the caller
+       (TProgram::setScreenMode, from a cmScreenChanged or a mode switch) clears and
+       redraws next, and the shadow is re-sized by the first write it gets. */
+    forgetScreen();
 }
 
 void THardwareInfo::setCaretPosition( ushort x, ushort y )
 {
-    COORD coord = { x, y };
-    SetConsoleCursorPosition( consoleHandle[cnOutput], coord );
+    /* Held rather than sent.  The application moves the caret as part of drawing,
+       and a caret that jumps to a cell whose text has not been written yet is the
+       same two-states-one-frame problem with a smaller footprint; the position the
+       frame ends on is the position the screen ends on, and that is the one worth
+       an API call. */
+    gCaretX = (short) x;
+    gCaretY = (short) y;
 }
 
 void THardwareInfo::setCaretSize( ushort size )
 {
-    if( size == 0 )
-    {
-        crInfo.bVisible = False;
-        crInfo.dwSize = 1;
-    }
-    else
-    {
-        crInfo.bVisible = True;
-        crInfo.dwSize = size;
-    }
+    const Boolean visible = (size != 0);
+    const DWORD want = visible ? (DWORD) size : 1;
 
+    /* Skipped when it is already the case.  TCursor::show() asks for the caret on
+       every redraw it does, and a SetConsoleCursorInfo that changes nothing is
+       still a call the console answers -- which is worth nothing except that
+       thousands of them a second is what this front used to do about a cursor. */
+    if( crInfo.bVisible == visible && crInfo.dwSize == want )
+        return;
+
+    crInfo.bVisible = visible;
+    crInfo.dwSize = want;
     SetConsoleCursorInfo( consoleHandle[cnOutput], &crInfo );
 }
 
+/* The cell the application drew, into the shadow, and no further: see the shadow
+   above for why forwarding it here is what made a streamed answer flicker. */
 void THardwareInfo::screenWrite( ushort x, ushort y, CHAR_INFO *buf, DWORD len )
 {
-    COORD size = {len,1};
-    COORD from = {0,0};
-    SMALL_RECT to = {x,y,x+len-1,y};
+    if( len == 0 )
+        return;
+    if( !ensureShadow() )
+        return;                     // no memory for the shadow: draw nothing rather
+                                    // than draw the wrong thing and lose the diff
+    if( x >= gShadowCols || y >= gShadowRows )
+        return;
+    if( (DWORD) ( gShadowCols - x ) < len )
+        len = (DWORD) ( gShadowCols - x );
 
-    WriteConsoleOutput( consoleHandle[cnOutput], buf, size, from, &to);
+    for( DWORD i = 0; i < len; ++i )
+        {
+        const size_t at = (size_t) y * gShadowCols + x + i;
+
+        if( (uchar) gShadow[at].Char.AsciiChar == (uchar) buf[i].Char.AsciiChar
+            && gShadow[at].Attributes == buf[i].Attributes )
+            continue;
+        if( !gDirty[at] )
+            {
+            gDirty[at] = 1;
+            ++gDirtyCount;
+            }
+        gShadow[at] = buf[i];
+        }
 }
 
 /* Is the "screen" a window of a desktop rather than the whole console?  No: the
@@ -291,24 +565,61 @@ Boolean THardwareInfo::windowed()
 }
 
 /* "Write the whole screen again, whether or not anything changed" -- hardware.h.
-   On this front there is nothing left to write, and the reason is in the two
-   functions above rather than in an assumption:
-     -- the writer does not buffer.  Every cell the classic layer draws reaches
-        WriteConsoleOutput in the call that draws it (TVWrite::L50 calls
-        screenWrite() for the topmost buffer without asking whether the cell is
-        already that colour);
-     -- so the console holds what the application last drew, which is what this
-        function is defined to put back.  What atui does when the screen and its
-        picture may have come apart is redraw the desktop, the menu bar and the
-        status line (src/tui/app.cpp's repaintScreen_()) and only then call this --
-        and that redraw is itself a full write through the function above.
-   The OS/2 drivers do have something to push, because there the driver keeps the
-   shadow of its own (hardwvos2.cpp's gDirty and flushCells()) and the session can
-   repaint behind it; a Win32 console has no picture of its own to disagree with.
-   A driver that ever buffers here has to make this write its buffer, and atui's
-   call would then be doing real work rather than asking for a flush. */
+   With a shadow this has something to write, and the shadow is what to write: it is
+   the application's own picture, cell for cell, and this function is called after
+   atui has repainted the desktop and the menu bar (src/tui/app.cpp's
+   repaintScreen_()), so the picture is finished by the time this runs.  Writing it
+   out whole is exactly what the old empty body achieved by construction -- the
+   console could not have come apart from what it had been handed, because it was
+   handed every cell as it was drawn -- and it is what a front that buffers owes:
+   a driver that keeps a buffer and does not push it here would leave a cleared
+   screen cleared, with the shadow calmly disagreeing. */
 void THardwareInfo::redrawScreen()
 {
+    if( !ensureShadow() )
+        return;
+    for( size_t i = 0; i < shadowCells(); ++i )
+        {
+        /* Skip the cells this driver has never been told anything about.  They are
+           not part of the application's picture: an unknown cell is the marker
+           forgetScreen() leaves behind, and writing it out would put a NUL in
+           attribute 0xFF on the screen -- not the old frame, not the new one, and
+           visible as both.  What the application has drawn since is in the shadow,
+           and that is the whole of what this function can honestly put back. */
+        if( (uchar) gShadow[i].Char.AsciiChar == 0
+            && gShadow[i].Attributes == 0xFF )
+            continue;
+        if( !gDirty[i] )
+            {
+            gDirty[i] = 1;
+            ++gDirtyCount;
+            }
+        }
+    flushCells( consoleHandle[cnOutput] );
+}
+
+/* The console the application cleared really is spaces in the default attribute, so
+   say so to the shadow instead of forgetting it: the cells that stay blank then cost
+   nothing on the way back, and a blank cell drawn as a blank cell is not a change.
+   The two fills below are what the old inline body in hardware.h did, unchanged --
+   attribute first, then the characters, which is the order that leaves the shortest
+   window of wrong colours if anything is looking. */
+void THardwareInfo::clearScreen( ushort w, ushort h )
+{
+    COORD coord = { 0, 0 };
+    DWORD read;
+
+    FillConsoleOutputAttribute( consoleHandle[cnOutput], 0x07, w*h, coord, &read );
+    FillConsoleOutputCharacterA( consoleHandle[cnOutput], ' ', w*h, coord, &read );
+    rememberScreenCleared( w );
+}
+
+/* The public flush.  Nothing in the classic layer calls it between frames --
+   TScreen::flushScreen() exists and atui does not use it -- so the real flush points
+   are waitForEvents(), where a frame ends, and redrawScreen(), above. */
+void THardwareInfo::flushScreen()
+{
+    flushCells( consoleHandle[cnOutput] );
 }
 
 /* How many buttons the console mouse reports.  The answer decides whether tvision
@@ -449,6 +760,14 @@ BOOL THardwareInfo::getKeyEvent( TEvent& event )
 
 void THardwareInfo::waitForEvents( int timeoutMs )
 {
+    /* The frame ends here, so the cells it drew go to the screen now, in one pass.
+       This is the only flush the application's own rhythm needs, and it is free to
+       live here rather than in screenWrite() because nothing can look at the screen
+       while the program is standing in this function -- the same reasoning and the
+       same hook as hardwvos2.cpp's waitForEvents() and, further up the tree,
+       source/platform/hardware.cpp: flush once for every time all the events have
+       been processed, only when blocking for events. */
+    flushCells( consoleHandle[cnOutput] );
     if (!pendingEvent)
         WaitForSingleObject( consoleHandle[cnInput], timeoutMs < 0 ? INFINITE : timeoutMs );
 }
