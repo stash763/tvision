@@ -1384,6 +1384,35 @@ static Boolean credibleRect_( RECT *fr )
     return True;
 }
 
+/* The bar beside the page and nowhere else: from the top of the window down to
+ * where the entry field starts.  The width is the client's right edge because
+ * gridFor already took gSbW out of the columns, so the last column of cells and
+ * the bar cannot overlap -- the same two facts PM holds at its 2592, where the
+ * bar is moved to `gClientW - ...` beside a page of `cols * gCellPxW`. */
+static void positionScrollBar( LONG clientW, LONG clientH )
+{
+    static Boolean sPlaced = False;
+    LONG h;
+
+    if( gSbar == 0 )
+        return;
+    h = clientH - gBandH - gEntryH;
+    if( h < 0 )
+        h = 0;
+    if( MoveWindow( gSbar, clientW - gSbW, 0, gSbW, h, True ) == 0 )
+        {
+        winuiLog( "scrollbar: MoveWindow failed, error %lu\n",
+                (unsigned long) GetLastError() );
+        return;
+        }
+    if( !sPlaced )
+        {
+        sPlaced = True;
+        winuiLog( "scrollbar: %d px wide (SM_CXVSCROLL), docked at x=%ld, %ld px high, right of the grid\n",
+                gSbW, (long) ( clientW - gSbW ), (long) h );
+        }
+}
+
 /* Where the strip goes: the client's whole width, immediately above the band,
  * which is the stack PM tiles (hardwspm.cpp:3350: the status on the floor and
  * the entry above it, the page over both). */
@@ -1442,6 +1471,27 @@ static void entryGrowTo_( int lines )
         winuiLog( "entry grow lines %d h %d cap %d\n", lines, gEntryH, cap );
         }
     positionEntry( rc.right - rc.left, rc.bottom - rc.top );
+    /* The bar too, and by name rather than by hope.  Its dock height is
+     * `clientH - gBandH - gEntryH`, so a strip that just grew has already made the
+     * number the bar was built with wrong; and the bar is a sibling of the entry,
+     * created after it, so wherever the two disagree the bar wins and draws over
+     * the text at the right edge -- which is what this looked like from the front.
+     *
+     * It cannot be left to applyClientSize() below, for two reasons that are both
+     * true.  That function returns as soon as it decides the *grid* has not
+     * changed, and a strip grow that does not cross a cell boundary changes
+     * nothing up there while still moving the bottom of the page down here.  And
+     * it does not know about the bar at all: the bar is not a cell, and on the
+     * console fronts there is no bar to know (src/tui/app.cpp creates a TScrollBar
+     * only when THardwareInfo::windowed() is False, and this front answers True).
+     *
+     * PM does not have this hole because growth there is a WM_SIZE to the group
+     * (hardwspm.cpp:1677 `WinSendMsg( gGroup, WM_SIZE, ... )`), whose handler
+     * retiles the page -- and the bar there is a child *of the page*, so it is
+     * re-docked by the page's own WM_SIZE.  Here the bar is a child of the frame
+     * and docked by hand, so the hand has to move on this path too, and this is
+     * the third place that hand moves: the constructor, WM_SIZE, and here. */
+    positionScrollBar( rc.right - rc.left, rc.bottom - rc.top );
     /* The grid has just lost or regained the strip's pixels, and everything
      * that follows from a size change follows here too: the shadow, tvision's
      * buffer, the layout. */
@@ -1467,10 +1517,13 @@ static void entryChanged_( void )
     /* "Not while I am counting": entryGrowTo_ ends in a client-size change and a
      * relayout, and a relayout is the sort of thing that can ask this function a
      * question.  It is less likely to matter than it was when the count was
-     * arithmetic over the strip's own width -- showing and hiding a scroll bar
-     * was that loop, and there is no scroll bar -- and a flag held across a count
-     * is cheaper than re-deriving, every time it is read, that nothing on the far
-     * side of that relayout can re-enter. */
+     * arithmetic over the strip's own width -- that loop used to be a scroll bar
+     * showing and hiding itself, and this front's bar neither shows nor hides
+     * itself any more (it is docked by hand in entryGrowTo_ and WM_SIZE, and a
+     * MoveWindow on a child window comes back as that child's WM_SIZE and not as
+     * anything this file listens for) -- and a flag held across a count is cheaper
+     * than re-deriving, every time it is read, that nothing on the far side of
+     * that relayout can re-enter. */
     if( gEntryWnd == 0 || gEntryCounting != 0 )
         return;
     ++gEntryCounting;
@@ -1882,34 +1935,11 @@ static void makeScrollBar( HWND parent )
         }
 }
 
-/* The bar beside the page and nowhere else: from the top of the window down to
- * where the entry field starts.  The width is the client's right edge because
- * gridFor already took gSbW out of the columns, so the last column of cells and
- * the bar cannot overlap -- the same two facts PM holds at its 2592, where the
- * bar is moved to `gClientW - ...` beside a page of `cols * gCellPxW`. */
-static void positionScrollBar( LONG clientW, LONG clientH )
-{
-    static Boolean sPlaced = False;
-    LONG h;
-
-    if( gSbar == 0 )
-        return;
-    h = clientH - gBandH - gEntryH;
-    if( h < 0 )
-        h = 0;
-    if( MoveWindow( gSbar, clientW - gSbW, 0, gSbW, h, True ) == 0 )
-        {
-        winuiLog( "scrollbar: MoveWindow failed, error %lu\n",
-                (unsigned long) GetLastError() );
-        return;
-        }
-    if( !sPlaced )
-        {
-        sPlaced = True;
-        winuiLog( "scrollbar: %d px wide (SM_CXVSCROLL), docked at x=%ld, %ld px high, right of the grid\n",
-                gSbW, (long) ( clientW - gSbW ), (long) h );
-        }
-}
+/* positionScrollBar(), which docks the window made just above, is up by
+ * positionEntry() rather than here: this file declares nothing ahead of use, and
+ * entryGrowTo_() has to reach the dock -- a prompt that grows moves the bottom of
+ * the page, and a bar left at its old length is a sibling of the entry that wins
+ * every argument about the right edge. */
 
 /* Tell the bar what the transcript is.
  *
