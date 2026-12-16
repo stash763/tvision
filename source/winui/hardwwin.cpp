@@ -330,6 +330,7 @@ static Boolean            gInterrupt  = False;
 // Counters, because "it paints" is a claim and these are the evidence for it.
 static unsigned long      gPaints     = 0;
 static unsigned long      gRuns       = 0;
+static unsigned long      gWindowDraws = 0;  // draws that reach the window itself
 static unsigned long      gWaits      = 0;
 static unsigned long      gKeysIn     = 0;
 static int                gKeysLogged = 0;
@@ -649,33 +650,27 @@ static int cellsToWide( const uchar *ch, int len, WCHAR *wide )
     return len;
 }
 
-static void paintWindow( HWND hWnd, HDC dc )
+/* Lays the whole shadow out on a device context: the pre-fill that keeps the
+ * strip beside the grid from showing what is behind the window, then one call
+ * per run of equal attribute.  It is given the memory surface when one exists
+ * and the window's own context when it does not, which is why it takes a DC. */
+static int paintCells( HDC dc, const RECT *client )
 {
-    RECT client;
     uchar runCh[ kRunMax ];
     WCHAR runWide[ kRunMax ];
     HFONT oldFont = 0;
+    int draws = 0;                    // text calls issued; the fill is not one
     ushort y;
-
-    GetClientRect( hWnd, &client );
 
     /* Every pixel of the client area is either a cell or the leftover strip
      * beside the last column and below the last row.  Filling first is what
      * stops that strip from showing whatever was behind the window, which reads
      * exactly like corruption -- the probe found that out in the useful order. */
     SetBkColor( dc, RGB( 0, 0, 0 ) );
-    ExtTextOut( dc, 0, 0, ETO_OPAQUE, &client, 0, 0, 0 );
+    ExtTextOut( dc, 0, 0, ETO_OPAQUE, client, 0, 0, 0 );
 
     if( gFont != 0 )
         oldFont = (HFONT) SelectObject( dc, gFont );
-
-    /* The GDI caret is an inversion laid over the window, so text arriving under
-     * it leaves inverted pixels behind when its own ink does not cover them: the
-     * residue the OS/2 front documents for its caret (hardwspm.cpp's flushScreen,
-     * with the box's screenshot behind it).  One pair of calls around the whole
-     * paint serves the same end here. */
-    if( gCaretOn && gFocused )
-        HideCaret( hWnd );
 
     for( y = 0; y < gShadowRows; ++y )
         {
@@ -707,13 +702,134 @@ static void paintWindow( HWND hWnd, HDC dc )
             ExtTextOutW( dc, rc.left, rc.top, ETO_OPAQUE, &rc, runWide,
                          cellsToWide( runCh, len, runWide ), 0 );
             ++gRuns;
+            ++draws;
             }
+        }
+
+    if( oldFont != 0 )
+        SelectObject( dc, oldFont );
+    return draws;
+}
+
+/* The surface the grid is composed on before the window sees it.
+ *
+ * The flicker this exists for is arithmetic rather than opinion.  A paint fills
+ * the client area and then lays the ink over that fill, and a paint is woken
+ * once per flushed frame, so while an answer is streaming the window spends
+ * every frame in a state nobody chose: the cells the frame touches go to the
+ * background colour, and their text arrives some milliseconds later.  One frame
+ * of that is invisible; ten a second of it is a flicker over the part of the
+ * screen that is changing, which is the part being read.
+ *
+ * Composing the same drawing on a memory bitmap and copying it over in one
+ * BitBlt leaves no in-between state for a person to see, because the only thing
+ * the window is asked to do per frame is the copy.  The copy is clipped to the
+ * update region like everything else from BeginPaint, so an invalidation of
+ * three cells costs three cells of blit and not the window.
+ *
+ * BitBlt, CreateCompatibleDC and CreateCompatibleBitmap are all in the NT
+ * headers this file is built against and all of them are 3.1 vintage, so
+ * buffering costs the load floor nothing -- tools/pe_imports.py keeps it that
+ * way.  A surface that cannot be allocated is not a reason to show nothing:
+ * paintCells then draws to the window as it did before, and the log says which
+ * of the two is happening. */
+static HDC                  gMemDC      = 0;
+static HBITMAP              gMemBmp     = 0;
+static HBITMAP              gMemOld     = 0;   // the stock bitmap ours replaced
+static int                  gMemW       = 0;
+static int                  gMemH       = 0;
+
+static void releasePaintSurface()
+{
+    if( gMemDC != 0 )
+        {
+        if( gMemOld != 0 )
+            SelectObject( gMemDC, gMemOld );  // let the DC go before its bitmap does
+        DeleteDC( gMemDC );
+        }
+    if( gMemBmp != 0 )
+        DeleteObject( gMemBmp );
+    gMemDC = 0;
+    gMemBmp = 0;
+    gMemOld = 0;
+    gMemW = gMemH = 0;
+}
+
+/* Builds the surface for a client area this size, throwing away the one built
+ * for the last size.  Returns whether there is somewhere to compose into. */
+static Boolean ensurePaintSurface( HDC dc, int w, int h )
+{
+    static int sSaid = 0;
+
+    if( gMemDC != 0 && gMemW == w && gMemH == h )
+        return True;
+    releasePaintSurface();
+
+    gMemDC = CreateCompatibleDC( dc );
+    if( gMemDC == 0 )
+        {
+        if( sSaid < 3 )
+            {
+            ++sSaid;
+            winuiLog( "paint: CreateCompatibleDC failed, error %lu: drawing to the "
+                    "window directly\n", (unsigned long) GetLastError() );
+            }
+        return False;
+        }
+    gMemBmp = CreateCompatibleBitmap( dc, w, h );
+    if( gMemBmp == 0 )
+        {
+        if( sSaid < 3 )
+            {
+            ++sSaid;
+            winuiLog( "paint: a %dx%d bitmap could not be made, error %lu: drawing "
+                    "to the window directly\n", (unsigned long) w, (unsigned long) h,
+                    (unsigned long) GetLastError() );
+            }
+        DeleteDC( gMemDC );
+        gMemDC = 0;
+        return False;
+        }
+    gMemOld = (HBITMAP) SelectObject( gMemDC, gMemBmp );
+    gMemW = w;
+    gMemH = h;
+    winuiLog( "paint: composing on a %dx%d bitmap\n", (unsigned long) w,
+            (unsigned long) h );
+    return True;
+}
+
+static void paintWindow( HWND hWnd, HDC dc )
+{
+    RECT client;
+    int w, h;
+
+    GetClientRect( hWnd, &client );
+    w = client.right - client.left;
+    h = client.bottom - client.top;
+
+    /* The GDI caret is an inversion laid over the window, so text arriving under
+     * it leaves inverted pixels behind when its own ink does not cover them: the
+     * residue the OS/2 front documents for its caret (hardwspm.cpp's flushScreen,
+     * with the box's screenshot behind it).  One pair of calls around everything
+     * that can move pixels serves the same end here, and the copy is one of
+     * those, which is the whole reason the pair moved out here from the cell
+     * loop. */
+    if( gCaretOn && gFocused )
+        HideCaret( hWnd );
+
+    if( w > 0 && h > 0 && ensurePaintSurface( dc, w, h ) )
+        {
+        paintCells( gMemDC, &client );
+        BitBlt( dc, 0, 0, gMemW, gMemH, gMemDC, 0, 0, SRCCOPY );
+        gWindowDraws += 1;
+        }
+    else
+        {
+        gWindowDraws += paintCells( dc, &client ) + 1;   // + the whole-client fill
         }
 
     if( gCaretOn && gFocused )
         ShowCaret( hWnd );
-    if( oldFont != 0 )
-        SelectObject( dc, oldFont );
     ++gPaints;
 }
 
@@ -2453,8 +2569,9 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
 
         paintWindow( hWnd, dc );
         if( gPaints <= 3 || gPaints % 256 == 0 )
-            winuiLog( "paint #%lu in %lu ms (%lu runs total)\n", gPaints,
-                    (unsigned long) (GetTickCount() - before), gRuns );
+            winuiLog( "paint #%lu in %lu ms (%lu runs total, %lu draws reached the "
+                    "window)\n", gPaints,
+                    (unsigned long) (GetTickCount() - before), gRuns, gWindowDraws );
         EndPaint( hWnd, &ps );
         return 0;
         }
@@ -2812,6 +2929,15 @@ static LRESULT CALLBACK winProc( HWND hWnd, UINT msg, WPARAM wParam, LONG lParam
         gSessMenu = 0;
         gSessPos = -1;
         gKeysOnPage = 0;         // nothing is holding the keyboard any more
+        releasePaintSurface();   // the surface was a child of this window's DC
+        /* Totals here rather than only in the destructor: a windowed front that
+         * is closing does not always reach it, and a count that prints only on
+         * the path that finished is a count of that path. */
+        winuiLog( "destroy: %lu paints, %lu run draws, %lu draws reached the window "
+                "-- %s\n", gPaints, gRuns, gWindowDraws,
+                gPaints != 0 && gWindowDraws == gPaints
+                    ? "composing on a bitmap, one copy per paint"
+                    : "drawing on the window directly" );
         if( gWin == hWnd )
             gWin = 0;
         gWinUp = False;
@@ -3085,6 +3211,14 @@ THardwareInfo::~THardwareInfo()
 {
     winuiLog( "done: %lu paints, %lu runs, %lu keys, %lu waits\n",
             gPaints, gRuns, gKeysIn, gWaits );
+    /* What the window itself was asked to do, which is the number the double
+     * buffer exists to make small: with a surface it is exactly one copy per
+     * paint, and the fill and every run of text land on the bitmap instead. */
+    winuiLog( "done: %lu draws reached the window in %lu paints -- %s\n",
+            gWindowDraws, gPaints,
+            gPaints != 0 && gWindowDraws == gPaints
+                ? "composing on a bitmap, one copy per paint"
+                : "drawing on the window directly" );
     restoreConsole();
     if( gWin != 0 )
         {
